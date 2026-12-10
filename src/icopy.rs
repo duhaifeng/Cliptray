@@ -287,7 +287,8 @@ fn uti_hint(uti: &str) -> KindHint {
         "public.utf8-plain-text" | "public.plain-text" | "public.utf16-plain-text" => {
             KindHint::Text
         }
-        "public.png" | "public.tiff" | "public.jpeg" | "public.jpg" => KindHint::Image,
+        "public.png" | "public.tiff" | "public.jpeg" | "public.jpg" | "public.bmp"
+        | "com.microsoft.bmp" => KindHint::Image,
         "public.file-url" => KindHint::File,
         _ => KindHint::Unknown,
     }
@@ -504,7 +505,7 @@ fn image_item(
 ) -> Result<Item> {
     let raw = paths.first().context("没有图片路径")?;
     let path = locate_image(raw, documents)?;
-    // iCopy 把 TIFF 也存成 `.png` 文件名，所以按文件头判断格式，不看扩展名。
+    // iCopy 把 TIFF、BMP 也存成 `.png` 文件名，所以按文件头判断格式，不看扩展名。
     let image = image::ImageReader::open(&path)
         .with_context(|| format!("无法读取图片 {}", path.display()))?
         .with_guessed_format()
@@ -994,6 +995,38 @@ mod tests {
             .unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(&pixels[..4], &[9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn imports_bmp_saved_with_a_png_name() {
+        let (dir, conn) = icopy_db();
+        let images = dir.path().join(IMAGE_DIR);
+        std::fs::create_dir_all(&images).unwrap();
+        let bmp = images.join("iCopy_bitmap.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([4, 5, 6, 255]))
+            .save_with_format(&bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        insert_row(
+            &conn,
+            2,
+            "public.png",
+            "",
+            bmp.to_str().unwrap(),
+            1.0,
+            &[],
+            0,
+        );
+        drop(conn);
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(store_dir.path()).unwrap();
+        let report = import(&mut store, dir.path()).unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.inserted, 1);
+        let item = store.latest().unwrap().unwrap();
+        let (pixels, w, h) = store.read_image(item.image_file.as_deref().unwrap()).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(&pixels[..4], &[4, 5, 6, 255]);
     }
 
     #[test]

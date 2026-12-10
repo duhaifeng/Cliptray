@@ -4,8 +4,12 @@
 //! 免费 Apps、购买是推广；快捷回复、备份、剪切板堆栈这三项功能本身还没有复刻。
 //! 外观见 `settings_ui`。
 
+#[cfg(target_os = "macos")]
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{
@@ -144,6 +148,15 @@ fn raise_if_asked(ctx: &egui::Context) {
     }
 }
 
+fn settings_icon() -> egui::IconData {
+    let (width, height, rgba) = crate::statusicon::app_icon_rgba();
+    egui::IconData {
+        rgba,
+        width,
+        height,
+    }
+}
+
 pub fn run(cfg: Config, paths: Paths) -> Result<()> {
     install_raise_handler();
     let viewport = egui::ViewportBuilder::default()
@@ -159,14 +172,19 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
         .with_title_shown(false)
         // 其他系统：不用系统标题栏（Wayland 下 GNOME 没有服务端装饰，补画的又小又看不清），
         // 在界面里自己画拖动条和关闭按钮，见 `ui_kit::window_controls`。
-        .with_decorations(cfg!(target_os = "macos"));
+        .with_decorations(cfg!(target_os = "macos"))
+        // 打开期间留在 Dock / 任务栏里，点图标就能把设置窗口换到前台。
+        // 关掉窗口后这个进程退出，图标跟着消失。守护进程本身仍不进 Dock。
+        .with_taskbar(true)
+        .with_icon(std::sync::Arc::new(settings_icon()));
     let options = eframe::NativeOptions {
         viewport,
         event_loop_builder: Some(Box::new(|_builder| {
             #[cfg(target_os = "macos")]
             {
                 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-                _builder.with_activation_policy(ActivationPolicy::Accessory);
+                // Regular 才会在 Dock 里占一个图标。Accessory 只有菜单栏，点不到。
+                _builder.with_activation_policy(ActivationPolicy::Regular);
             }
         })),
         ..Default::default()
@@ -175,6 +193,11 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
         "Cliptray",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            {
+                let (w, h, rgba) = crate::statusicon::app_icon_rgba();
+                crate::platform::set_dock_icon(w, h, &rgba);
+            }
             let have_cjk = picker::install_system_fonts(&cc.egui_ctx);
             let lang = Lang::resolve(
                 cfg.language,
@@ -203,16 +226,39 @@ struct SettingsApp {
     confirm: Option<Confirm>,
     error: Option<String>,
     focused_once: bool,
-    /// 从 iCopy 导入时填写的 data.sqlite 或目录。
+    /// 从 iCopy 导入时填写的 data.sqlite 或目录。iCopy 只有 macOS 版。
+    #[cfg(target_os = "macos")]
     import_path: String,
+    #[cfg(target_os = "macos")]
     import_note: Option<ImportNote>,
+    /// 后台导入。界面线程只收结果，避免大图历史卡住设置窗口。
+    #[cfg(target_os = "macos")]
+    import_job: Option<Receiver<std::result::Result<crate::icopy::ImportReport, ImportFail>>>,
+    /// 这次导入用的路径。权限被拒绝时，文件面板要指回这里。
+    #[cfg(target_os = "macos")]
+    import_source: Option<PathBuf>,
+    /// 已经让用户点选过一次。再被拒绝就只提示，不再弹面板。
+    #[cfg(target_os = "macos")]
+    import_after_pick: bool,
+    /// 点选带来的读取权限。导入线程还在读的时候不能丢掉，否则作用域会提前结束。
+    #[cfg(target_os = "macos")]
+    import_access: Option<crate::platform::PickedPath>,
 }
 
+#[cfg(target_os = "macos")]
 enum ImportNote {
     Ok(String),
     Err(String),
 }
 
+#[cfg(target_os = "macos")]
+enum ImportFail {
+    /// 读 iCopy 容器被系统拦住，要在主线程弹出文件面板。
+    NeedPick,
+    Message(String),
+}
+
+#[cfg(target_os = "macos")]
 fn import_at(
     data_dir: &std::path::Path,
     source: &std::path::Path,
@@ -222,6 +268,7 @@ fn import_at(
 }
 
 /// macOS 拒绝读取其他 App 容器时，`stat` 仍可能成功，真正 `open` 才失败，SQLite 报 error 14。
+#[cfg(target_os = "macos")]
 fn access_blocked(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}");
     text.contains("Permission denied")
@@ -244,19 +291,38 @@ impl SettingsApp {
             confirm: None,
             error: None,
             focused_once: false,
+            #[cfg(target_os = "macos")]
             import_path: crate::icopy::default_documents_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            #[cfg(target_os = "macos")]
             import_note: None,
+            #[cfg(target_os = "macos")]
+            import_job: None,
+            #[cfg(target_os = "macos")]
+            import_source: None,
+            #[cfg(target_os = "macos")]
+            import_after_pick: false,
+            #[cfg(target_os = "macos")]
+            import_access: None,
         }
     }
 
-    fn run_import(&mut self) {
+    #[cfg(target_os = "macos")]
+    fn importing(&self) -> bool {
+        self.import_job.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_import(&mut self, ctx: &egui::Context) {
+        if self.importing() {
+            return;
+        }
         let raw = self.import_path.trim();
         let source = if raw.is_empty() {
             crate::icopy::default_documents_dir()
         } else {
-            Some(std::path::PathBuf::from(raw))
+            Some(PathBuf::from(raw))
         };
         let Some(source) = source else {
             self.import_note = Some(ImportNote::Err(
@@ -264,15 +330,85 @@ impl SettingsApp {
             ));
             return;
         };
-        match import_at(&self.paths.data_dir, &source) {
-            Ok(text) => {
-                self.import_note = Some(ImportNote::Ok(self.lang_summary(text)));
+        // 留空时用的是找出来的目录，写回输入框，方便选中复制。
+        self.import_path = source.display().to_string();
+        self.import_access = None;
+        self.spawn_import(ctx, source, false);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_import(&mut self, ctx: &egui::Context, source: PathBuf, after_pick: bool) {
+        let data_dir = self.paths.data_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let reading = source.clone();
+        let spawned = std::thread::Builder::new()
+            .name("icopy-import".into())
+            .spawn(move || {
+                let result = match import_at(&data_dir, &reading) {
+                    Ok(report) => Ok(report),
+                    Err(e) if access_blocked(&e) => Err(ImportFail::NeedPick),
+                    Err(e) => Err(ImportFail::Message(format!("{e:#}"))),
+                };
+                let _ = tx.send(result);
+            });
+        if let Err(e) = spawned {
+            self.import_note = Some(ImportNote::Err(format!("{e:#}")));
+            return;
+        }
+        self.import_source = Some(source);
+        self.import_after_pick = after_pick;
+        self.import_job = Some(rx);
+        self.import_note = None;
+        ctx.request_repaint();
+    }
+
+    /// 把已经结束的导入收上来。文件面板必须留在主线程。
+    #[cfg(target_os = "macos")]
+    fn poll_import(&mut self, ctx: &egui::Context) {
+        let ready = {
+            let Some(rx) = &self.import_job else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => None,
             }
-            Err(e) if access_blocked(&e) => self.import_with_user_pick(&source),
-            Err(e) => self.import_note = Some(ImportNote::Err(format!("{e:#}"))),
+        };
+        self.import_job = None;
+        let source = self.import_source.take();
+        let after_pick = self.import_after_pick;
+        // 工作线程已经读完，可以结束上一次点选的作用域。
+        self.import_access = None;
+        let Some(result) = ready else {
+            self.import_note = Some(ImportNote::Err(
+                self.word(MenuWord::ImportInterrupted).to_owned(),
+            ));
+            return;
+        };
+        match result {
+            Ok(report) => {
+                self.import_note = Some(ImportNote::Ok(self.lang_summary(report)));
+            }
+            Err(ImportFail::NeedPick) => {
+                if after_pick {
+                    self.import_note = Some(ImportNote::Err(
+                        self.word(MenuWord::ImportDenied).to_owned(),
+                    ));
+                } else if let Some(source) = source {
+                    self.import_with_user_pick(ctx, &source);
+                }
+            }
+            Err(ImportFail::Message(msg)) => {
+                self.import_note = Some(ImportNote::Err(msg));
+            }
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn lang_summary(&self, report: crate::icopy::ImportReport) -> String {
         let mut text = self
             .lang
@@ -285,7 +421,9 @@ impl SettingsApp {
     }
 
     /// 直接读被系统拦住时，让用户在打开面板里点一次。点选会把读权限交给这个进程。
-    fn import_with_user_pick(&mut self, source: &std::path::Path) {
+    /// 面板本身在主线程；选完之后的导入仍回到后台线程。
+    #[cfg(target_os = "macos")]
+    fn import_with_user_pick(&mut self, ctx: &egui::Context, source: &Path) {
         let Some(picked) =
             crate::platform::pick_existing(Some(source), self.word(MenuWord::ImportPick))
         else {
@@ -294,14 +432,10 @@ impl SettingsApp {
             ));
             return;
         };
-        self.import_path = picked.path.display().to_string();
-        self.import_note = Some(match import_at(&self.paths.data_dir, &picked.path) {
-            Ok(report) => ImportNote::Ok(self.lang_summary(report)),
-            Err(e) if access_blocked(&e) => {
-                ImportNote::Err(self.word(MenuWord::ImportDenied).to_owned())
-            }
-            Err(e) => ImportNote::Err(format!("{e:#}")),
-        });
+        let path = picked.path.clone();
+        self.import_path = path.display().to_string();
+        self.import_access = Some(picked);
+        self.spawn_import(ctx, path, true);
     }
 
     fn word(&self, word: MenuWord) -> &'static str {
@@ -440,6 +574,8 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         raise_if_asked(ctx);
+        #[cfg(target_os = "macos")]
+        self.poll_import(ctx);
         // 窗口被完全挡住时 eframe 不再调用 `ui`。逻辑帧继续预约重绘，才能看到 SIGUSR1。
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
@@ -568,13 +704,14 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
             ("alt".to_owned(), "Alt".to_owned()),
             ("ctrl".to_owned(), "Ctrl".to_owned()),
         ];
-        ui_kit::form_row(ui, app.word(MenuWord::NumberShortcut), |ui| {
+        ui_kit::leading_row(ui, |ui| {
             if let Some(v) =
-                ui_kit::dropdown(ui, "num", &app.cfg.number_modifier, &modifiers, 150.0)
+                ui_kit::dropdown(ui, "num", &app.cfg.number_modifier, &modifiers, 190.0)
             {
                 app.cfg.number_modifier = v;
                 app.persist(false);
             }
+            ui_kit::row_label(ui, app.word(MenuWord::NumberShortcut));
             ui_kit::weak(ui, "+ 1~9");
         });
         let clicks = [
@@ -591,29 +728,32 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
                 app.word(MenuWord::SelectOnly).to_owned(),
             ),
         ];
-        ui_kit::form_row(ui, app.word(MenuWord::OnPress), |ui| {
+        ui_kit::leading_row(ui, |ui| {
             if let Some(v) = ui_kit::dropdown(ui, "press", &app.cfg.click_action, &clicks, 190.0) {
                 app.cfg.click_action = v;
                 app.persist(false);
             }
+            ui_kit::row_label(ui, app.word(MenuWord::OnPress));
         });
         let actions = [
             (Action::Paste, app.word(MenuWord::InputContent).to_owned()),
             (Action::Copy, app.word(MenuWord::CopyContent).to_owned()),
         ];
-        ui_kit::form_row(ui, app.word(MenuWord::DoubleClickEnter), |ui| {
+        ui_kit::leading_row(ui, |ui| {
             if let Some(v) = ui_kit::dropdown(ui, "enter", &app.cfg.enter_action, &actions, 190.0) {
                 app.cfg.enter_action = v;
                 app.cfg.double_click_action = v;
                 app.persist(false);
             }
+            ui_kit::row_label(ui, app.word(MenuWord::DoubleClickEnter));
         });
         let groups = group_options(app.lang);
-        ui_kit::form_row(ui, app.word(MenuWord::DefaultGroup), |ui| {
+        ui_kit::leading_row(ui, |ui| {
             if let Some(v) = ui_kit::dropdown(ui, "group", &app.cfg.default_tag, &groups, 190.0) {
                 app.cfg.default_tag = v;
                 app.persist(false);
             }
+            ui_kit::row_label(ui, app.word(MenuWord::DefaultGroup));
         });
         check(ui, app, MenuWord::AutoClose, |c| &mut c.auto_hide, false);
         check(
@@ -654,11 +794,12 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
     );
     ui_kit::card(ui, |ui| {
         let disks = disk_options(app.cfg.disk_limit_mb, app.lang);
-        ui_kit::form_row(ui, app.word(MenuWord::DiskLimit), |ui| {
-            if let Some(v) = ui_kit::dropdown(ui, "disk", &app.cfg.disk_limit_mb, &disks, 130.0) {
+        ui_kit::leading_row(ui, |ui| {
+            if let Some(v) = ui_kit::dropdown(ui, "disk", &app.cfg.disk_limit_mb, &disks, 190.0) {
                 app.cfg.disk_limit_mb = v;
                 app.persist(false);
             }
+            ui_kit::row_label(ui, app.word(MenuWord::DiskLimit));
         });
         let stops = history_options(app.cfg.history_days, app.lang);
         ui_kit::form_row(ui, app.word(MenuWord::TimeLimit), |ui| {
@@ -668,6 +809,16 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+/// 可选中的多行文字，方便把路径和报错复制出去。
+#[cfg(target_os = "macos")]
+fn copyable(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.add(
+        egui::Label::new(RichText::new(text).color(color))
+            .selectable(true)
+            .wrap(),
+    );
 }
 
 fn general_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
@@ -707,37 +858,59 @@ fn general_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
             (Language::Zh, "中文".to_owned()),
             (Language::En, "English".to_owned()),
         ];
-        ui_kit::form_row(ui, app.word(MenuWord::Language), |ui| {
-            if let Some(v) = ui_kit::dropdown(ui, "lang", &app.cfg.language, &languages, 160.0) {
+        ui_kit::leading_row(ui, |ui| {
+            if let Some(v) = ui_kit::dropdown(ui, "lang", &app.cfg.language, &languages, 190.0) {
                 app.set_language(v);
             }
+            ui_kit::row_label(ui, app.word(MenuWord::Language));
         });
     });
 
+    #[cfg(target_os = "macos")]
     ui_kit::section_header(
         ui,
         Glyph::Clipboard,
         Color32::from_rgb(0x3D, 0xB8, 0x7A),
         app.word(MenuWord::ImportFromIcopy),
     );
+    #[cfg(target_os = "macos")]
     ui_kit::card(ui, |ui| {
         ui_kit::weak(ui, app.word(MenuWord::ImportHelp));
         let path_hint = app.word(MenuWord::ImportPathHint);
-        ui.add(
-            TextEdit::singleline(&mut app.import_path)
-                .hint_text(path_hint)
-                .desired_width(f32::INFINITY)
-                .margin(vec2(8.0, 6.0)),
-        );
-        if ui_kit::pill_button(ui, app.word(MenuWord::ImportAction), true).clicked() {
-            app.run_import();
+        let busy = app.importing();
+        ui.horizontal(|ui| {
+            let button = 28.0;
+            let gap = ui.spacing().item_spacing.x;
+            // 先提交文本框，同一帧里改完路径再点导入才会用到新路径。
+            // 找到的路径留在文本框里，选中后可以复制。
+            ui.add(
+                TextEdit::singleline(&mut app.import_path)
+                    .hint_text(path_hint)
+                    .desired_width((ui.available_width() - button - gap).max(40.0))
+                    .margin(vec2(8.0, 6.0)),
+            );
+            if busy {
+                let (rect, _) = ui.allocate_exact_size(vec2(button, button), Sense::hover());
+                ui.put(
+                    rect,
+                    egui::Spinner::new()
+                        .size(16.0)
+                        .color(ui_kit::TEXT_WEAK),
+                );
+            } else if ui_kit::import_button(ui, app.word(MenuWord::ImportAction), true).clicked()
+            {
+                app.start_import(ui.ctx());
+            }
+        });
+        if busy {
+            copyable(ui, app.word(MenuWord::Importing), ui_kit::TEXT_WEAK);
         }
         if let Some(note) = &app.import_note {
             let (text, color) = match note {
                 ImportNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
                 ImportNote::Err(text) => (text.as_str(), ui_kit::ERROR),
             };
-            ui.label(RichText::new(text).color(color));
+            copyable(ui, text, color);
         }
     });
 

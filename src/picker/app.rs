@@ -77,6 +77,10 @@ struct Resident {
     /// 当前（或最近一次）显示的会话号，回复里原样带回。
     session: u64,
     shown: bool,
+    /// 已经要求过一次“保持隐藏”。eframe 第一帧画完会把窗口强行显示，这次命令在那之后才执行。
+    concealed: bool,
+    /// 上一帧窗口是否拥有焦点。用来发现强行显示之后窗口又到了前台。
+    saw_focus: bool,
 }
 
 pub struct PickerApp {
@@ -151,6 +155,8 @@ impl PickerApp {
             commands,
             session: 0,
             shown: false,
+            concealed: false,
+            saw_focus: false,
         });
     }
 
@@ -172,6 +178,7 @@ impl PickerApp {
                 let _ = writeln!(out, "{line}");
                 let _ = out.flush();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
                 // 窗口藏起来后应用仍是前台；让出前台，守护进程随后模拟的 ⌘V 才会发给原来的应用。
                 crate::platform::yield_focus();
             }
@@ -224,8 +231,37 @@ impl PickerApp {
             self.error = Some(format!("{e:#}"));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
+    }
+
+    /// 没在显示时把窗口藏起来，并让点击穿过它。
+    ///
+    /// eframe 为了避免白闪，第一帧画完会无条件 `set_visible(true)`，而且发生在本帧视口命令之前。
+    /// 常驻面板这时还没进入显示会话，窗口全透明、置顶，却会吃掉后面应用的点击。
+    /// 这里补一次隐藏；若那次强行显示把焦点抢走了，下一帧再补一次。
+    /// 隐藏之后不再每帧发送，避免 `send_viewport_cmd` 不断请求重绘。
+    fn conceal_unshown(&mut self, ctx: &egui::Context) {
+        let Some(resident) = &mut self.resident else {
+            return;
+        };
+        if resident.shown {
+            return;
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        let regained = focused && !resident.saw_focus;
+        let first = !resident.concealed;
+        resident.saw_focus = focused;
+        if !first && !regained {
+            return;
+        }
+        resident.concealed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+        if focused {
+            crate::platform::yield_focus();
+        }
     }
 
     fn pick(&mut self, ctx: &egui::Context, idx: usize, action: Action) {
@@ -789,6 +825,7 @@ impl eframe::App for PickerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.resident.is_some() {
             self.poll_commands(ctx);
+            self.conceal_unshown(ctx);
         }
     }
 
@@ -1514,6 +1551,25 @@ mod tests {
             closed
         }
 
+        fn viewport_commands(
+            &mut self,
+            f: impl FnOnce(&mut PickerApp, &egui::Context),
+        ) -> Vec<egui::ViewportCommand> {
+            f(&mut self.app, &self.ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |_| {});
+            let commands = out
+                .viewport_output
+                .get_mut(&egui::ViewportId::ROOT)
+                .map(|viewport| std::mem::take(&mut viewport.commands))
+                .unwrap_or_default();
+            out.textures_delta.clear();
+            commands
+        }
+
         fn press(&mut self, key: Key, modifiers: Modifiers) -> bool {
             self.frame(vec![egui::Event::Key {
                 key,
@@ -1601,6 +1657,36 @@ mod tests {
         assert_eq!(h.app.st.selected, 0);
         assert_eq!(h.selected_text().as_deref(), Some("three"));
         assert!(!h.frame(vec![]), "常驻面板绝不请求关闭窗口");
+    }
+
+    #[test]
+    fn resident_panel_conceals_itself_until_shown() {
+        let mut h = Harness::new(cfg(), &["one"]);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        h.app.make_resident(rx);
+
+        let commands = h.viewport_commands(|app, ctx| app.conceal_unshown(ctx));
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Visible(false))),
+            "未显示时要藏起窗口，抵消 eframe 第一帧的强制显示"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::MousePassthrough(true))),
+            "未显示时点击要穿过窗口"
+        );
+
+        let again = h.viewport_commands(|app, ctx| app.conceal_unshown(ctx));
+        assert!(
+            again.iter().all(|c| !matches!(
+                c,
+                egui::ViewportCommand::Visible(_) | egui::ViewportCommand::MousePassthrough(_)
+            )),
+            "已经藏好后不再每帧发命令"
+        );
     }
 
     #[test]

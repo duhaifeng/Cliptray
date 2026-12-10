@@ -78,6 +78,89 @@ pub fn colorize(rgba: &[u8], rgb: [u8; 3]) -> Vec<u8> {
     out
 }
 
+/// 应用程序图标，和 `assets/cliptray.svg` 以及打包进 `.app` 的图同一张。
+///
+/// 菜单栏剪影中间是空的，放到 Dock 里看起来像镂空。这里是实心圆角底加白色剪贴板。
+/// 图案缩到画布的 80% 并居中，和 `assets/mac_icon.py` 交给 iconutil 的结果一致，
+/// 这样系统套上圆角遮罩后和「应用程序」里的图标对齐。
+pub fn app_icon_rgba() -> (u32, u32, Vec<u8>) {
+    use std::sync::OnceLock;
+    static ICON: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
+    let (w, h, px) = ICON.get_or_init(render_app_icon);
+    (*w, *h, px.clone())
+}
+
+/// 画布边长。Dock 放大预览和 Linux 任务栏都够用，又不必每次打开设置都栅格化 1024。
+const APP_ICON_SIZE: u32 = 512;
+/// 品牌底色，取自 `assets/cliptray.svg` 的 `#0f9d8a`。
+const APP_TEAL: [u8; 3] = [0x0f, 0x9d, 0x8a];
+
+fn render_app_icon() -> (u32, u32, Vec<u8>) {
+    let n = APP_ICON_SIZE;
+    let mut px = vec![0u8; (n * n * 4) as usize];
+    let step = 1.0 / SUPERSAMPLE as f32;
+    let samples = SUPERSAMPLE * SUPERSAMPLE;
+    for y in 0..n {
+        for x in 0..n {
+            let mut red = 0u32;
+            let mut green = 0u32;
+            let mut blue = 0u32;
+            let mut hit = 0u32;
+            for sy in 0..SUPERSAMPLE {
+                for sx in 0..SUPERSAMPLE {
+                    let p = (
+                        x as f32 + (sx as f32 + 0.5) * step,
+                        y as f32 + (sy as f32 + 0.5) * step,
+                    );
+                    match app_icon_sample(p) {
+                        None => {}
+                        Some(false) => {
+                            red += APP_TEAL[0] as u32;
+                            green += APP_TEAL[1] as u32;
+                            blue += APP_TEAL[2] as u32;
+                            hit += 1;
+                        }
+                        Some(true) => {
+                            red += 255;
+                            green += 255;
+                            blue += 255;
+                            hit += 1;
+                        }
+                    }
+                }
+            }
+            if hit == 0 {
+                continue;
+            }
+            let i = ((y * n + x) * 4) as usize;
+            px[i] = (red / hit) as u8;
+            px[i + 1] = (green / hit) as u8;
+            px[i + 2] = (blue / hit) as u8;
+            px[i + 3] = (hit * 255 / samples) as u8;
+        }
+    }
+    (n, n, px)
+}
+
+/// 画布坐标落到 SVG 图案上时返回颜色：`false` 是青绿底，`true` 是白色剪贴板。画布外是 `None`。
+fn app_icon_sample(p: (f32, f32)) -> Option<bool> {
+    // mac_icon.py 把整张图缩到 80% 再居中，四边各留 10%。
+    let s = APP_ICON_SIZE as f32;
+    let x = (p.0 - 0.1 * s) / (0.8 * s) * 64.0;
+    let y = (p.1 - 0.1 * s) / (0.8 * s) * 64.0;
+    let q = (x, y);
+    // viewBox 64，圆角 14 的实心底。
+    if rounded_box(q, (32.0, 32.0), (32.0, 32.0), 14.0) >= 0.0 {
+        return None;
+    }
+    // 板身是描边（线宽 4，圆角 5），中间透出底色，不是菜单栏那种镂空 alpha。
+    let board = rounded_box(q, (32.0, 33.0), (16.0, 19.0), 5.0).abs() - 2.0 < 0.0;
+    let clip = rounded_box(q, (32.0, 13.5), (8.0, 4.5), 3.0) < 0.0;
+    let line_a = capsule(q, (23.0, 29.0), (41.0, 29.0), 4.0) < 0.0;
+    let line_b = capsule(q, (23.0, 38.0), (35.0, 38.0), 4.0) < 0.0;
+    Some(board || clip || line_a || line_b)
+}
+
 /// RGBA 转 ksni 要的 ARGB（每个像素循环右移一字节）。
 pub fn rgba_to_argb(rgba: &[u8]) -> Vec<u8> {
     let mut out = rgba.to_vec();
@@ -122,5 +205,22 @@ mod tests {
         let (_, _, px) = clipboard_template_rgba();
         // 夹子下沿在 y=22，缝 3 像素，板身上框线（y≈14..20 的外圈）在夹子范围内被挖空。
         assert_eq!(alpha(&px, 36, 24), 0, "夹子下方留缝");
+    }
+
+    fn app_px(px: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * APP_ICON_SIZE + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    }
+
+    #[test]
+    fn app_icon_is_solid_teal_like_the_applications_icon() {
+        let (w, h, px) = app_icon_rgba();
+        assert_eq!((w, h), (APP_ICON_SIZE, APP_ICON_SIZE));
+        assert_eq!(app_px(&px, 0, 0)[3], 0, "四角透明，留给系统圆角遮罩");
+        assert_eq!(app_px(&px, 256, 262), [0x0f, 0x9d, 0x8a, 255], "板身内部是实心底色");
+        assert_eq!(app_px(&px, 180, 262), [0x0f, 0x9d, 0x8a, 255], "描边内侧也是底色");
+        assert_eq!(app_px(&px, 256, 237), [255, 255, 255, 255], "第一行字是白色");
+        assert_eq!(app_px(&px, 154, 262), [255, 255, 255, 255], "板身描边是白色");
+        assert_eq!(app_px(&px, 256, 138), [255, 255, 255, 255], "夹子是白色");
     }
 }

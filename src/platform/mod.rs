@@ -346,9 +346,20 @@ pub fn pick_existing(initial: Option<&std::path::Path>, message: &str) -> Option
     }
 }
 
+/// 把设置进程的图标放进 Dock。窗口图标走 eframe；macOS 的 Dock 用的是应用图标。
+/// 其他平台没有单独的 Dock 图标，任务栏用的就是窗口图标。
+pub fn set_dock_icon(width: u32, height: u32, rgba: &[u8]) {
+    #[cfg(target_os = "macos")]
+    macos::set_application_icon(width, height, rgba);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height, rgba);
+    }
+}
+
 /// 把 `pid` 那个进程已经打开的窗口带到前面。
 ///
-/// 设置窗口是 Accessory：再点一次菜单不会新开进程，系统也不会替我们把旧窗口抬上来。
+/// 设置窗口开着时留在 Dock / 任务栏里。再点一次菜单不会新开进程，
 /// macOS 上从外面激活那个进程；其他平台靠设置进程自己收到 `SIGUSR1` 后把窗口显示出来。
 pub fn raise_process(pid: u32) {
     #[cfg(target_os = "macos")]

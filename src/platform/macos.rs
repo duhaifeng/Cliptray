@@ -507,6 +507,65 @@ pub fn pick_existing(initial: Option<&Path>, message: &str) -> Option<super::Pic
     }
 }
 
+/// 把剪贴板图标设成这个进程的 Dock 图标。必须在主线程、`NSApp` 已经创建之后调用。
+pub fn set_application_icon(width: u32, height: u32, rgba: &[u8]) {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    let encoded = image::codecs::png::PngEncoder::new(&mut png).write_image(
+        rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    );
+    if encoded.is_ok() {
+        unsafe { apply_application_icon(&png) };
+    }
+}
+
+unsafe fn apply_application_icon(png: &[u8]) {
+    type ClassMsg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type WithBytes =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, usize) -> *mut c_void;
+    type Init = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type Set = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    unsafe {
+        let nsdata = objc_getClass(c"NSData".as_ptr());
+        let nsimage = objc_getClass(c"NSImage".as_ptr());
+        let nsapp = objc_getClass(c"NSApplication".as_ptr());
+        if nsdata.is_null() || nsimage.is_null() || nsapp.is_null() {
+            return;
+        }
+        let class_msg: ClassMsg = std::mem::transmute(objc_msgSend as *const ());
+        let with_bytes: WithBytes = std::mem::transmute(objc_msgSend as *const ());
+        let init: Init = std::mem::transmute(objc_msgSend as *const ());
+        let set: Set = std::mem::transmute(objc_msgSend as *const ());
+        let data = with_bytes(
+            nsdata,
+            sel_registerName(c"dataWithBytes:length:".as_ptr()),
+            png.as_ptr(),
+            png.len(),
+        );
+        if data.is_null() {
+            return;
+        }
+        let image = class_msg(nsimage, sel_registerName(c"alloc".as_ptr()));
+        let image = init(image, sel_registerName(c"initWithData:".as_ptr()), data);
+        if image.is_null() {
+            return;
+        }
+        let app = class_msg(nsapp, sel_registerName(c"sharedApplication".as_ptr()));
+        if !app.is_null() {
+            set(
+                app,
+                sel_registerName(c"setApplicationIconImage:".as_ptr()),
+                image,
+            );
+        }
+        // NSApp 已经 retain 了图标，这里放掉 alloc 得到的那一份。
+        set(image, sel_registerName(c"release".as_ptr()), std::ptr::null_mut());
+    }
+}
+
 /// 结束 [`pick_existing`] 保住的安全作用域并释放 NSURL。
 pub fn end_security_scope(url: *mut c_void) {
     if url.is_null() {

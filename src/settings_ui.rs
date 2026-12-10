@@ -193,6 +193,15 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// 下拉这一行从卡片左缘排起，和勾选框同一条左缘；名称跟在控件后面。
+pub fn leading_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal(|ui| add(ui)).inner
+}
+
+pub fn row_label(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).color(TEXT));
+}
+
 /// 一行表单：标签右对齐占一列，控件紧接在右边。
 pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
@@ -279,6 +288,45 @@ pub fn dropdown<T: Clone + PartialEq>(
             }
         });
     (value != *current).then_some(value)
+}
+
+/// 方形图标按钮。悬停时显示 `tip`。
+pub fn import_button(ui: &mut Ui, tip: &str, enabled: bool) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    let fill = if enabled && resp.hovered() {
+        CONTROL_HOVER
+    } else {
+        CONTROL_BG
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), fill);
+    let color = if enabled { TEXT } else { TEXT_WEAK };
+    draw_import_icon(ui.painter(), rect.shrink(6.5), color);
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tip)
+}
+
+/// 向下的箭头进入托盘，表示导入。
+fn draw_import_icon(p: &Painter, g: Rect, color: Color32) {
+    let w = g.width();
+    let line = Stroke::new((w * 0.1).max(1.2), color);
+    let c = g.center();
+    let tip = pos2(c.x, g.top() + w * 0.58);
+    p.line_segment([pos2(c.x, g.top()), tip], line);
+    p.line_segment([pos2(c.x - w * 0.24, tip.y - w * 0.24), tip], line);
+    p.line_segment([pos2(c.x + w * 0.24, tip.y - w * 0.24), tip], line);
+    let y = g.bottom();
+    let rise = w * 0.28;
+    p.line_segment([pos2(g.left(), y - rise), pos2(g.left(), y)], line);
+    p.line_segment([pos2(g.left(), y), pos2(g.right(), y)], line);
+    p.line_segment([pos2(g.right(), y), pos2(g.right(), y - rise)], line);
 }
 
 /// 药丸形按钮（恢复默认、初始化、+、−）。

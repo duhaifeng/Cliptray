@@ -122,6 +122,9 @@ fn run_with(
         .with_resizable(false)
         .with_always_on_top()
         .with_visible(!resident)
+        // 常驻窗口会先被 eframe 强行显示一帧（见 PickerApp::conceal_unshown）。
+        // 在真正藏起来之前，点击要穿过去，不能挡住后面的应用。
+        .with_mouse_passthrough(resident)
         .with_taskbar(false);
     let options = eframe::NativeOptions {
         viewport,

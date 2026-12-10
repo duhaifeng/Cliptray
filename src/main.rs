@@ -74,7 +74,8 @@ enum Cmd {
     },
     /// 检查运行环境（会话类型、热键、剪切板、字体……）
     Doctor,
-    /// 从 iCopy 的 data.sqlite 导入剪切板历史
+    /// 从 iCopy 的 data.sqlite 导入剪切板历史。iCopy 只有 macOS 版。
+    #[cfg(target_os = "macos")]
     ImportIcopy {
         /// data.sqlite，或包含它的目录。省略时使用本机 iCopy 的 Documents
         source: Option<PathBuf>,
@@ -137,6 +138,7 @@ fn run() -> Result<()> {
         } => clear(&paths, &tag, keep_favorites, yes),
         Cmd::Config { action } => config_cmd(action, &config_path, &cfg),
         Cmd::Doctor => doctor(&cfg, &paths, &config_path),
+        #[cfg(target_os = "macos")]
         Cmd::ImportIcopy { source } => import_icopy(&paths, source.as_deref()),
     }
 }
@@ -234,6 +236,7 @@ fn config_cmd(action: ConfigCmd, path: &std::path::Path, cfg: &Config) -> Result
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn import_icopy(paths: &Paths, source: Option<&std::path::Path>) -> Result<()> {
     let source = match source {
         Some(p) => p.to_owned(),
