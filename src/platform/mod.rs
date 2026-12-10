@@ -346,6 +346,122 @@ pub fn pick_existing(initial: Option<&std::path::Path>, message: &str) -> Option
     }
 }
 
+/// 文件面板的结果。取消和「这台机器没有文件面板」要分开，后者才提示用户自己填路径。
+pub enum FilePick {
+    Chosen(PickedPath),
+    Cancelled,
+    Unavailable,
+}
+
+/// 选择一个已有文件。macOS 用打开面板；Linux 依次试 `zenity`、`kdialog`。
+pub fn pick_open_file(initial: Option<&std::path::Path>, message: &str) -> FilePick {
+    #[cfg(target_os = "macos")]
+    {
+        match macos::pick_file(initial, message) {
+            Some(path) => FilePick::Chosen(path),
+            None => FilePick::Cancelled,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        linux_file_dialog(message, initial, false)
+    }
+}
+
+/// 选择保存位置。`suggested` 的最后一段是默认文件名。
+pub fn pick_save_file(suggested: &std::path::Path, message: &str) -> FilePick {
+    #[cfg(target_os = "macos")]
+    {
+        match macos::pick_save(suggested, message) {
+            Some(path) => FilePick::Chosen(path),
+            None => FilePick::Cancelled,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        linux_file_dialog(message, Some(suggested), true)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linux_file_dialog(message: &str, initial: Option<&std::path::Path>, save: bool) -> FilePick {
+    let suggested = initial
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let zenity = if save {
+        vec![
+            "--file-selection".to_owned(),
+            "--save".to_owned(),
+            "--confirm-overwrite".to_owned(),
+            format!("--title={message}"),
+            format!("--filename={suggested}"),
+        ]
+    } else {
+        vec![
+            "--file-selection".to_owned(),
+            format!("--title={message}"),
+            format!("--filename={suggested}"),
+        ]
+    };
+    match run_dialog("zenity", &zenity) {
+        DialogRun::Path(path) => return FilePick::Chosen(PickedPath { path }),
+        DialogRun::Cancelled => return FilePick::Cancelled,
+        DialogRun::Missing => {}
+    }
+    let start = if suggested.is_empty() {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .display()
+            .to_string()
+    } else {
+        suggested
+    };
+    let kdialog = if save {
+        vec![
+            format!("--title={message}"),
+            "--getsavefilename".to_owned(),
+            start,
+        ]
+    } else {
+        vec![
+            format!("--title={message}"),
+            "--getopenfilename".to_owned(),
+            start,
+        ]
+    };
+    match run_dialog("kdialog", &kdialog) {
+        DialogRun::Path(path) => FilePick::Chosen(PickedPath { path }),
+        DialogRun::Cancelled => FilePick::Cancelled,
+        DialogRun::Missing => FilePick::Unavailable,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+enum DialogRun {
+    Path(std::path::PathBuf),
+    Cancelled,
+    Missing,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_dialog(program: &str, args: &[String]) -> DialogRun {
+    match std::process::Command::new(program).args(args).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DialogRun::Missing,
+        Err(_) => DialogRun::Cancelled,
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let text = text.trim();
+            if text.is_empty() {
+                DialogRun::Cancelled
+            } else {
+                DialogRun::Path(std::path::PathBuf::from(text))
+            }
+        }
+        Ok(_) => DialogRun::Cancelled,
+    }
+}
+
 /// 把设置进程的图标放进 Dock。窗口图标走 eframe；macOS 的 Dock 用的是应用图标。
 /// 其他平台没有单独的 Dock 图标，任务栏用的就是窗口图标。
 pub fn set_dock_icon(width: u32, height: u32, rgba: &[u8]) {

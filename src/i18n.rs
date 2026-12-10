@@ -194,8 +194,35 @@ impl Lang {
                 "macOS 不允许 Cliptray 读取 iCopy 的数据目录。请打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，加入 Cliptray 并打开开关，然后重新导入。",
                 "macOS blocked Cliptray from reading iCopy's folder. In System Settings → Privacy & Security → Full Disk Access, enable Cliptray, then import again.",
             ),
+            MenuWord::TransferTitle => ("导入与导出", "Import & Export"),
+            MenuWord::TransferHelp => (
+                "把剪切板历史导出成一个压缩包（数据文件，有图片时一并带上），或从这种文件导入。每条记录有 ID，同一份数据再次导入会跳过，不会重复出现。文件只记录路径。",
+                "Export clipboard history as one archive (the data file, plus images when there are any), or import that file. Each record has an id, so importing the same data again is skipped. Files keep their paths.",
+            ),
+            MenuWord::ExportAction => ("导出", "Export"),
+            MenuWord::Exporting => ("正在导出…", "Exporting…"),
+            MenuWord::TransferPathHint => (
+                "数据文件路径，留空则选择文件",
+                "Data file path, or leave empty to choose a file",
+            ),
+            MenuWord::TransferNeedPath => (
+                "请填写数据文件的路径。这台机器没有可用的文件选择窗口。",
+                "Enter the data file path. No file chooser is available on this machine.",
+            ),
+            MenuWord::TransferPickOpen => (
+                "选择要导入的 Cliptray 数据文件",
+                "Choose a Cliptray data file to import",
+            ),
+            MenuWord::TransferPickSave => ("导出 Cliptray 数据", "Export Cliptray data"),
         };
         if self == Lang::Zh { zh } else { en }
+    }
+
+    pub fn export_summary(self, count: usize) -> String {
+        match self {
+            Lang::Zh => format!("已导出 {count} 条"),
+            Lang::En => format!("Exported {count}"),
+        }
     }
 
     pub fn import_summary(self, inserted: usize, skipped: usize, failed: usize) -> String {
@@ -280,6 +307,14 @@ pub enum MenuWord {
     ImportNotFound,
     ImportPick,
     ImportDenied,
+    TransferTitle,
+    TransferHelp,
+    ExportAction,
+    Exporting,
+    TransferPathHint,
+    TransferNeedPath,
+    TransferPickOpen,
+    TransferPickSave,
 }
 
 /// 固定文案，取自 iCopy 本地化表里对应功能的叫法。

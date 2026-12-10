@@ -147,22 +147,89 @@ impl Store {
         Ok(true)
     }
 
+    /// 导入 Cliptray 自己导出的记录。
+    ///
+    /// 同一条数据再次导入时不新增：先看内容摘要，再看导出文件里的 `id`。
+    /// 目标库里这个 `id` 已经被别的内容占用时，改用新的 `id` 插入，避免覆盖。
+    /// 返回是否新插入。已存在且这次是收藏时，会补上收藏。
+    pub fn import_preserved(&mut self, item: &Item) -> Result<bool> {
+        if item.digest.is_empty() {
+            anyhow::bail!("条目 {} 没有标识", item.id);
+        }
+        let existing: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "select id, favorite from t_data where digest = ? limit 1",
+                [&item.digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, favorite)) = existing {
+            if item.favorite && favorite == 0 {
+                self.set_favorite(id, true)?;
+            }
+            return Ok(false);
+        }
+        if item.id > 0 && self.get(item.id)?.is_some() {
+            let mut fresh = item.clone();
+            fresh.id = 0;
+            self.write_new(&fresh)?;
+            return Ok(true);
+        }
+        self.write_new(item)?;
+        Ok(true)
+    }
+
+    /// 全部历史，按 `id` 从小到大。导出用。
+    pub fn all_items(&self) -> Result<Vec<Item>> {
+        let mut stmt = self.conn.prepare(
+            "select id, createtime, favorite, data from t_data order by id asc",
+        )?;
+        let rows = stmt.query_map([], row_to_item)?;
+        let mut out = Vec::new();
+        for r in rows {
+            match r? {
+                Ok(item) => out.push(item),
+                Err(e) => eprintln!("跳过损坏的历史条目: {e:#}"),
+            }
+        }
+        Ok(out)
+    }
+
     fn write_new(&self, item: &Item) -> Result<()> {
         let data = serde_json::to_vec(item)?;
-        self.conn.execute(
-            "insert into t_data (pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
-             values (?, ?, ?, ?, ?, ?, ?, ?)",
-            rusqlite::params![
-                item.kind.as_i64(),
-                item.source_app.clone().unwrap_or_default(),
-                item.text.clone().unwrap_or_default(),
-                item.filepath_column(),
-                item.created_at,
-                data,
-                item.favorite as i64,
-                item.digest,
-            ],
-        )?;
+        if item.id > 0 {
+            self.conn.execute(
+                "insert into t_data (id, pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
+                 values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![
+                    item.id,
+                    item.kind.as_i64(),
+                    item.source_app.clone().unwrap_or_default(),
+                    item.text.clone().unwrap_or_default(),
+                    item.filepath_column(),
+                    item.created_at,
+                    data,
+                    item.favorite as i64,
+                    item.digest,
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "insert into t_data (pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
+                 values (?, ?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![
+                    item.kind.as_i64(),
+                    item.source_app.clone().unwrap_or_default(),
+                    item.text.clone().unwrap_or_default(),
+                    item.filepath_column(),
+                    item.created_at,
+                    data,
+                    item.favorite as i64,
+                    item.digest,
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -493,6 +560,26 @@ mod tests {
         item.favorite = false;
         assert!(!s.insert_if_absent(&item).unwrap());
         assert!(s.get(id).unwrap().unwrap().favorite);
+    }
+
+    #[test]
+    fn import_preserved_keeps_id_and_skips_the_same_record() {
+        let (_d, mut src) = store();
+        let id = src.insert(&text("hello", 4.0)).unwrap().id();
+        let item = src.get(id).unwrap().unwrap();
+
+        let (_d2, mut dst) = store();
+        assert!(dst.import_preserved(&item).unwrap());
+        assert_eq!(dst.get(id).unwrap().unwrap().text.as_deref(), Some("hello"));
+        assert!(!dst.import_preserved(&item).unwrap());
+        assert_eq!(dst.count().unwrap(), 1);
+
+        let (_d3, mut busy) = store();
+        busy.insert(&text("other", 1.0)).unwrap();
+        assert!(busy.import_preserved(&item).unwrap());
+        assert_eq!(busy.count().unwrap(), 2);
+        assert!(!busy.import_preserved(&item).unwrap());
+        assert_eq!(busy.count().unwrap(), 2);
     }
 
     #[test]

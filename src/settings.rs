@@ -4,11 +4,9 @@
 //! 免费 Apps、购买是推广；快捷回复、备份、剪切板堆栈这三项功能本身还没有复刻。
 //! 外观见 `settings_ui`。
 
-#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-#[cfg(target_os = "macos")]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use anyhow::{Result, anyhow};
@@ -34,7 +32,7 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Clipboard, Page::General, Page::Blacklist];
+    const ALL: [Page; 3] = [Page::General, Page::Clipboard, Page::Blacklist];
 
     fn word(self) -> MenuWord {
         match self {
@@ -243,6 +241,23 @@ struct SettingsApp {
     /// 点选带来的读取权限。导入线程还在读的时候不能丢掉，否则作用域会提前结束。
     #[cfg(target_os = "macos")]
     import_access: Option<crate::platform::PickedPath>,
+    /// Cliptray 自己的数据文件。留空时点导出/导入会弹出系统文件面板。
+    transfer_path: String,
+    transfer_note: Option<TransferNote>,
+    transfer_job: Option<Receiver<std::result::Result<TransferDone, String>>>,
+    /// 保存或打开面板给出的权限，要留到后台读写结束。
+    transfer_access: Option<crate::platform::PickedPath>,
+    transfer_exporting: bool,
+}
+
+enum TransferNote {
+    Ok(String),
+    Err(String),
+}
+
+enum TransferDone {
+    Exported(usize),
+    Imported(crate::transfer::Report),
 }
 
 #[cfg(target_os = "macos")]
@@ -305,7 +320,23 @@ impl SettingsApp {
             import_after_pick: false,
             #[cfg(target_os = "macos")]
             import_access: None,
+            transfer_path: String::new(),
+            transfer_note: None,
+            transfer_job: None,
+            transfer_access: None,
+            transfer_exporting: false,
         }
+    }
+
+    fn busy(&self) -> bool {
+        if self.transfer_job.is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.import_job.is_some() {
+            return true;
+        }
+        false
     }
 
     #[cfg(target_os = "macos")]
@@ -315,7 +346,7 @@ impl SettingsApp {
 
     #[cfg(target_os = "macos")]
     fn start_import(&mut self, ctx: &egui::Context) {
-        if self.importing() {
+        if self.busy() {
             return;
         }
         let raw = self.import_path.trim();
@@ -410,14 +441,12 @@ impl SettingsApp {
 
     #[cfg(target_os = "macos")]
     fn lang_summary(&self, report: crate::icopy::ImportReport) -> String {
-        let mut text = self
-            .lang
-            .import_summary(report.inserted, report.skipped, report.failed);
-        if !report.failures.is_empty() {
-            text.push('\n');
-            text.push_str(&report.failures.join("\n"));
-        }
-        text
+        self.summarize(
+            report.inserted,
+            report.skipped,
+            report.failed,
+            &report.failures,
+        )
     }
 
     /// 直接读被系统拦住时，让用户在打开面板里点一次。点选会把读权限交给这个进程。
@@ -436,6 +465,150 @@ impl SettingsApp {
         self.import_path = path.display().to_string();
         self.import_access = Some(picked);
         self.spawn_import(ctx, path, true);
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context) {
+        self.start_transfer(ctx, true);
+    }
+
+    fn start_data_import(&mut self, ctx: &egui::Context) {
+        self.start_transfer(ctx, false);
+    }
+
+    fn start_transfer(&mut self, ctx: &egui::Context, export: bool) {
+        if self.busy() {
+            return;
+        }
+        let Some(path) = self.resolve_transfer_path(export) else {
+            return;
+        };
+        self.spawn_transfer(ctx, path, export);
+    }
+
+    /// 输入框里有路径就用它；否则弹出系统的保存或打开面板。
+    fn resolve_transfer_path(&mut self, save: bool) -> Option<PathBuf> {
+        let typed = self.transfer_path.trim();
+        if !typed.is_empty() {
+            self.transfer_access = None;
+            let path = expand_tilde(typed);
+            if save && path.extension().is_none() {
+                return Some(path.with_extension("zip"));
+            }
+            return Some(path);
+        }
+        let suggested = suggested_archive();
+        let message = self.word(if save {
+            MenuWord::TransferPickSave
+        } else {
+            MenuWord::TransferPickOpen
+        });
+        let picked = if save {
+            crate::platform::pick_save_file(&suggested, message)
+        } else {
+            crate::platform::pick_open_file(Some(suggested.parent().unwrap_or(Path::new("."))), message)
+        };
+        match picked {
+            crate::platform::FilePick::Chosen(picked) => {
+                let path = picked.path.clone();
+                self.transfer_path = path.display().to_string();
+                self.transfer_access = Some(picked);
+                Some(path)
+            }
+            crate::platform::FilePick::Cancelled => None,
+            crate::platform::FilePick::Unavailable => {
+                self.transfer_note = Some(TransferNote::Err(
+                    self.word(MenuWord::TransferNeedPath).to_owned(),
+                ));
+                None
+            }
+        }
+    }
+
+    fn spawn_transfer(&mut self, ctx: &egui::Context, path: PathBuf, export: bool) {
+        let data_dir = self.paths.data_dir.clone();
+        let reading = path.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("cliptray-transfer".into())
+            .spawn(move || {
+                let result = if export {
+                    match Store::open(&data_dir)
+                        .and_then(|store| crate::transfer::export(&store, &reading))
+                    {
+                        Ok(n) => Ok(TransferDone::Exported(n)),
+                        Err(e) => Err(format!("{e:#}")),
+                    }
+                } else {
+                    match Store::open(&data_dir)
+                        .and_then(|mut store| crate::transfer::import(&mut store, &reading))
+                    {
+                        Ok(report) => Ok(TransferDone::Imported(report)),
+                        Err(e) => Err(format!("{e:#}")),
+                    }
+                };
+                let _ = tx.send(result);
+            });
+        if let Err(e) = spawned {
+            self.transfer_access = None;
+            self.transfer_note = Some(TransferNote::Err(format!("{e:#}")));
+            return;
+        }
+        self.transfer_path = path.display().to_string();
+        self.transfer_exporting = export;
+        self.transfer_job = Some(rx);
+        self.transfer_note = None;
+        ctx.request_repaint();
+    }
+
+    fn poll_transfer(&mut self, ctx: &egui::Context) {
+        let ready = {
+            let Some(rx) = &self.transfer_job else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        self.transfer_job = None;
+        // 后台已经读写完，可以结束文件面板给的作用域。
+        self.transfer_access = None;
+        let Some(result) = ready else {
+            self.transfer_note = Some(TransferNote::Err(
+                self.word(MenuWord::ImportInterrupted).to_owned(),
+            ));
+            return;
+        };
+        self.transfer_note = Some(match result {
+            Ok(TransferDone::Exported(count)) => {
+                let mut text = self.lang.export_summary(count);
+                if !self.transfer_path.is_empty() {
+                    text.push('\n');
+                    text.push_str(&self.transfer_path);
+                }
+                TransferNote::Ok(text)
+            }
+            Ok(TransferDone::Imported(report)) => TransferNote::Ok(self.summarize(
+                report.inserted,
+                report.skipped,
+                report.failed,
+                &report.failures,
+            )),
+            Err(msg) => TransferNote::Err(msg),
+        });
+    }
+
+    fn summarize(&self, inserted: usize, skipped: usize, failed: usize, failures: &[String]) -> String {
+        let mut text = self.lang.import_summary(inserted, skipped, failed);
+        if !failures.is_empty() {
+            text.push('\n');
+            text.push_str(&failures.join("\n"));
+        }
+        text
     }
 
     fn word(&self, word: MenuWord) -> &'static str {
@@ -574,6 +747,7 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         raise_if_asked(ctx);
+        self.poll_transfer(ctx);
         #[cfg(target_os = "macos")]
         self.poll_import(ctx);
         // 窗口被完全挡住时 eframe 不再调用 `ui`。逻辑帧继续预约重绘，才能看到 SIGUSR1。
@@ -809,10 +983,99 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
             }
         });
     });
+
+    ui_kit::section_header(
+        ui,
+        Glyph::Clipboard,
+        Color32::from_rgb(0x3D, 0xB8, 0x7A),
+        app.word(MenuWord::TransferTitle),
+    );
+    ui_kit::card(ui, |ui| {
+        ui_kit::weak(ui, app.word(MenuWord::TransferHelp));
+        let hint = app.word(MenuWord::TransferPathHint);
+        ui.add(
+            TextEdit::singleline(&mut app.transfer_path)
+                .hint_text(hint)
+                .desired_width(ui.available_width())
+                .margin(vec2(8.0, 6.0)),
+        );
+        let enabled = !app.busy();
+        ui.horizontal(|ui| {
+            if ui_kit::pill_button(ui, app.word(MenuWord::ExportAction), enabled).clicked() {
+                app.start_export(ui.ctx());
+            }
+            if ui_kit::pill_button(ui, app.word(MenuWord::ImportAction), enabled).clicked() {
+                app.start_data_import(ui.ctx());
+            }
+        });
+        if app.transfer_job.is_some() {
+            let word = if app.transfer_exporting {
+                MenuWord::Exporting
+            } else {
+                MenuWord::Importing
+            };
+            copyable(ui, app.word(word), ui_kit::TEXT_WEAK);
+        }
+        if let Some(note) = &app.transfer_note {
+            let (text, color) = match note {
+                TransferNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
+                TransferNote::Err(text) => (text.as_str(), ui_kit::ERROR),
+            };
+            copyable(ui, text, color);
+        }
+    });
+
+    #[cfg(target_os = "macos")]
+    ui_kit::section_header(
+        ui,
+        Glyph::Clipboard,
+        Color32::from_rgb(0x2B, 0x9F, 0xE6),
+        app.word(MenuWord::ImportFromIcopy),
+    );
+    #[cfg(target_os = "macos")]
+    ui_kit::card(ui, |ui| {
+        ui_kit::weak(ui, app.word(MenuWord::ImportHelp));
+        let path_hint = app.word(MenuWord::ImportPathHint);
+        let running = app.importing();
+        ui.horizontal(|ui| {
+            let button = 28.0;
+            let gap = ui.spacing().item_spacing.x;
+            // 先提交文本框，同一帧里改完路径再点导入才会用到新路径。
+            // 找到的路径留在文本框里，选中后可以复制。
+            ui.add(
+                TextEdit::singleline(&mut app.import_path)
+                    .hint_text(path_hint)
+                    .desired_width((ui.available_width() - button - gap).max(40.0))
+                    .margin(vec2(8.0, 6.0)),
+            );
+            if running {
+                let (rect, _) = ui.allocate_exact_size(vec2(button, button), Sense::hover());
+                ui.put(
+                    rect,
+                    egui::Spinner::new()
+                        .size(16.0)
+                        .color(ui_kit::TEXT_WEAK),
+                );
+            } else if ui_kit::import_button(ui, app.word(MenuWord::ImportAction), !app.busy())
+                .clicked()
+            {
+                app.start_import(ui.ctx());
+            }
+        });
+        if running {
+            copyable(ui, app.word(MenuWord::Importing), ui_kit::TEXT_WEAK);
+        }
+        if let Some(note) = &app.import_note {
+            let (text, color) = match note {
+                ImportNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
+                ImportNote::Err(text) => (text.as_str(), ui_kit::ERROR),
+            };
+            copyable(ui, text, color);
+        }
+    });
 }
 
 /// 可选中的多行文字，方便把路径和报错复制出去。
-#[cfg(target_os = "macos")]
 fn copyable(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.add(
         egui::Label::new(RichText::new(text).color(color))
@@ -864,54 +1127,6 @@ fn general_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
             }
             ui_kit::row_label(ui, app.word(MenuWord::Language));
         });
-    });
-
-    #[cfg(target_os = "macos")]
-    ui_kit::section_header(
-        ui,
-        Glyph::Clipboard,
-        Color32::from_rgb(0x3D, 0xB8, 0x7A),
-        app.word(MenuWord::ImportFromIcopy),
-    );
-    #[cfg(target_os = "macos")]
-    ui_kit::card(ui, |ui| {
-        ui_kit::weak(ui, app.word(MenuWord::ImportHelp));
-        let path_hint = app.word(MenuWord::ImportPathHint);
-        let busy = app.importing();
-        ui.horizontal(|ui| {
-            let button = 28.0;
-            let gap = ui.spacing().item_spacing.x;
-            // 先提交文本框，同一帧里改完路径再点导入才会用到新路径。
-            // 找到的路径留在文本框里，选中后可以复制。
-            ui.add(
-                TextEdit::singleline(&mut app.import_path)
-                    .hint_text(path_hint)
-                    .desired_width((ui.available_width() - button - gap).max(40.0))
-                    .margin(vec2(8.0, 6.0)),
-            );
-            if busy {
-                let (rect, _) = ui.allocate_exact_size(vec2(button, button), Sense::hover());
-                ui.put(
-                    rect,
-                    egui::Spinner::new()
-                        .size(16.0)
-                        .color(ui_kit::TEXT_WEAK),
-                );
-            } else if ui_kit::import_button(ui, app.word(MenuWord::ImportAction), true).clicked()
-            {
-                app.start_import(ui.ctx());
-            }
-        });
-        if busy {
-            copyable(ui, app.word(MenuWord::Importing), ui_kit::TEXT_WEAK);
-        }
-        if let Some(note) = &app.import_note {
-            let (text, color) = match note {
-                ImportNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
-                ImportNote::Err(text) => (text.as_str(), ui_kit::ERROR),
-            };
-            copyable(ui, text, color);
-        }
     });
 
     ui.allocate_ui_with_layout(
@@ -1016,6 +1231,28 @@ fn check(
         *field(&mut app.cfg) = value;
         app.persist(launch);
     }
+}
+
+fn suggested_archive() -> PathBuf {
+    let dir = directories::UserDirs::new()
+        .and_then(|dirs| dirs.download_dir().map(|p| p.to_path_buf()))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    dir.join("cliptray.zip")
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
 }
 
 fn group_options(lang: Lang) -> Vec<(String, String)> {

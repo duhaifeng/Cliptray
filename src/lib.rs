@@ -20,3 +20,4 @@ pub mod settings;
 mod settings_ui;
 pub mod statusicon;
 pub mod store;
+pub mod transfer;

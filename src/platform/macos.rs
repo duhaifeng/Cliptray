@@ -378,6 +378,15 @@ unsafe extern "C" {
 
 /// 让用户选一个已有文件或目录，并尽量保住这次选择的安全作用域。必须在主线程调用。
 pub fn pick_existing(initial: Option<&Path>, message: &str) -> Option<super::PickedPath> {
+    pick_panel(initial, message, true)
+}
+
+/// 只选文件，不选目录。导入数据文件用。必须在主线程调用。
+pub fn pick_file(initial: Option<&Path>, message: &str) -> Option<super::PickedPath> {
+    pick_panel(initial, message, false)
+}
+
+fn pick_panel(initial: Option<&Path>, message: &str, directories: bool) -> Option<super::PickedPath> {
     use std::ffi::{CStr, CString, c_char};
     type ClassMsg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type WithStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
@@ -413,7 +422,7 @@ pub fn pick_existing(initial: Option<&Path>, message: &str) -> Option<super::Pic
         with_bool(
             panel,
             sel_registerName(c"setCanChooseDirectories:".as_ptr()),
-            1,
+            directories as i8,
         );
         with_bool(
             panel,
@@ -481,6 +490,132 @@ pub fn pick_existing(initial: Option<&Path>, message: &str) -> Option<super::Pic
             return None;
         }
         let url = at(urls, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
+        if url.is_null() {
+            return None;
+        }
+        let path_ns = class_msg(url, sel_registerName(c"path".as_ptr()));
+        if path_ns.is_null() {
+            return None;
+        }
+        let bytes = utf8(path_ns, sel_registerName(c"UTF8String".as_ptr()));
+        if bytes.is_null() {
+            return None;
+        }
+        let path = PathBuf::from(CStr::from_ptr(bytes).to_string_lossy().as_ref());
+        let access = if start(
+            url,
+            sel_registerName(c"startAccessingSecurityScopedResource".as_ptr()),
+        ) != 0
+        {
+            let retained = class_msg(url, sel_registerName(c"retain".as_ptr()));
+            if retained.is_null() { url } else { retained }
+        } else {
+            std::ptr::null_mut()
+        };
+        Some(super::PickedPath { path, access })
+    }
+}
+
+/// 让用户选一个保存位置。`suggested` 的文件名会填进保存面板。必须在主线程调用。
+pub fn pick_save(suggested: &Path, message: &str) -> Option<super::PickedPath> {
+    use std::ffi::{CStr, CString, c_char};
+    type ClassMsg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type WithStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type WithObj = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    type WithBool = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+    type Run = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    type Start = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8;
+    type Utf8 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+    unsafe {
+        let nsstring = objc_getClass(c"NSString".as_ptr());
+        let nsurl = objc_getClass(c"NSURL".as_ptr());
+        let panel_cls = objc_getClass(c"NSSavePanel".as_ptr());
+        if nsstring.is_null() || nsurl.is_null() || panel_cls.is_null() {
+            return None;
+        }
+        let class_msg: ClassMsg = std::mem::transmute(objc_msgSend as *const ());
+        let with_str: WithStr = std::mem::transmute(objc_msgSend as *const ());
+        let with_obj: WithObj = std::mem::transmute(objc_msgSend as *const ());
+        let with_bool: WithBool = std::mem::transmute(objc_msgSend as *const ());
+        let run: Run = std::mem::transmute(objc_msgSend as *const ());
+        let start: Start = std::mem::transmute(objc_msgSend as *const ());
+        let utf8: Utf8 = std::mem::transmute(objc_msgSend as *const ());
+        let panel = class_msg(panel_cls, sel_registerName(c"savePanel".as_ptr()));
+        if panel.is_null() {
+            return None;
+        }
+        with_bool(
+            panel,
+            sel_registerName(c"setCanCreateDirectories:".as_ptr()),
+            1,
+        );
+        let message = CString::new(message).unwrap_or_else(|_| CString::new("").unwrap());
+        let message_ns = with_str(
+            nsstring,
+            sel_registerName(c"stringWithUTF8String:".as_ptr()),
+            message.as_ptr(),
+        );
+        if !message_ns.is_null() {
+            with_obj(panel, sel_registerName(c"setMessage:".as_ptr()), message_ns);
+        }
+        if let Some(parent) = suggested.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Some(text) = parent.to_str()
+            && let Ok(c_dir) = CString::new(text)
+        {
+            let dir_ns = with_str(
+                nsstring,
+                sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                c_dir.as_ptr(),
+            );
+            if !dir_ns.is_null() {
+                type MakeUrl =
+                    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+                let make_url: MakeUrl = std::mem::transmute(objc_msgSend as *const ());
+                let url = make_url(
+                    nsurl,
+                    sel_registerName(c"fileURLWithPath:".as_ptr()),
+                    dir_ns,
+                );
+                if !url.is_null() {
+                    with_obj(panel, sel_registerName(c"setDirectoryURL:".as_ptr()), url);
+                }
+            }
+        }
+        let name = suggested
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cliptray.zip");
+        if let Ok(c_name) = CString::new(name) {
+            let name_ns = with_str(
+                nsstring,
+                sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                c_name.as_ptr(),
+            );
+            if !name_ns.is_null() {
+                with_obj(
+                    panel,
+                    sel_registerName(c"setNameFieldStringValue:".as_ptr()),
+                    name_ns,
+                );
+            }
+        }
+        let app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if !app_cls.is_null() {
+            let app = class_msg(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if !app.is_null() {
+                type Activate = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+                let activate: Activate = std::mem::transmute(objc_msgSend as *const ());
+                activate(
+                    app,
+                    sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+                    1,
+                );
+            }
+        }
+        if run(panel, sel_registerName(c"runModal".as_ptr())) != 1 {
+            return None;
+        }
+        let url = class_msg(panel, sel_registerName(c"URL".as_ptr()));
         if url.is_null() {
             return None;
         }
