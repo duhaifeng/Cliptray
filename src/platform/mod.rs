@@ -314,6 +314,51 @@ pub fn yield_focus() {
     macos::yield_focus();
 }
 
+/// 用户在系统文件面板里选中的路径。macOS 上会保住安全作用域，直到这个值被丢掉。
+pub struct PickedPath {
+    pub path: std::path::PathBuf,
+    #[cfg(target_os = "macos")]
+    access: *mut std::ffi::c_void,
+}
+
+impl Drop for PickedPath {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.access.is_null() {
+            macos::end_security_scope(self.access);
+        }
+    }
+}
+
+/// 弹出系统的打开面板，让用户选一个已有的文件或目录。
+///
+/// macOS 会拦住对「其他 App 容器」的直接读取（SQLite 因此报 error 14）。
+/// 用户在这个面板里点一下，系统才把读权限发给当前进程。其他平台没有这个限制，返回 `None`。
+pub fn pick_existing(initial: Option<&std::path::Path>, message: &str) -> Option<PickedPath> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pick_existing(initial, message)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (initial, message);
+        None
+    }
+}
+
+/// 把 `pid` 那个进程已经打开的窗口带到前面。
+///
+/// 设置窗口是 Accessory：再点一次菜单不会新开进程，系统也不会替我们把旧窗口抬上来。
+/// macOS 上从外面激活那个进程；其他平台靠设置进程自己收到 `SIGUSR1` 后把窗口显示出来。
+pub fn raise_process(pid: u32) {
+    #[cfg(target_os = "macos")]
+    macos::raise_process(pid);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+    }
+}
+
 /// macOS 合成按键需要「辅助功能」授权；其他平台不需要，恒为真。
 pub fn accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]

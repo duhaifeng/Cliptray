@@ -4,6 +4,9 @@
 //! 免费 Apps、购买是推广；快捷回复、备份、剪切板堆栈这三项功能本身还没有复刻。
 //! 外观见 `settings_ui`。
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
 use anyhow::{Result, anyhow};
 use eframe::egui::{
     self, Color32, CornerRadius, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, vec2,
@@ -59,7 +62,90 @@ const HISTORY: &[u32] = &[1, 7, 30, 90, 180, 365, 0];
 /// 磁盘上限（MiB）。1GB 是 iCopy 设置页上看到的当前值，其余档位是常用步进。
 const DISK_MB: &[u64] = &[0, 100, 512, 1024, 2048, 5120];
 
+/// 守护进程再点一次「设置」时发 `SIGUSR1`。处理函数只写原子变量并往管道写一个字节。
+static RAISE: AtomicBool = AtomicBool::new(false);
+static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
+static UI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+extern "C" fn on_raise(sig: libc::c_int) {
+    RAISE.store(true, Ordering::SeqCst);
+    let fd = WAKE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = [1u8];
+        unsafe {
+            libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+    // 有的 libc 在信号送达后把处理函数还原成默认（会杀掉进程）。马上装回去。
+    unsafe {
+        libc::signal(sig, on_raise as *const () as libc::sighandler_t);
+    }
+}
+
+/// 装上 `SIGUSR1` 处理，并放开启动时由守护进程挡住的那个信号。
+/// 管道用来立刻叫醒事件循环；只靠 200ms 的重绘，窗口被挡住时要等下一帧才出现。
+fn install_raise_handler() {
+    let mut fds = [0; 2];
+    // 写端必须非阻塞：信号处理函数里不能卡在 write 上。读端保持阻塞，线程才不会空转。
+    let piped = unsafe { libc::pipe(fds.as_mut_ptr()) == 0 };
+    unsafe {
+        if piped {
+            let flags = libc::fcntl(fds[1], libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            WAKE_WRITE.store(fds[1], Ordering::SeqCst);
+        }
+        libc::signal(libc::SIGUSR1, on_raise as *const () as libc::sighandler_t);
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGUSR1);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+    if !piped {
+        return;
+    }
+    let read_fd = fds[0];
+    let _ = std::thread::Builder::new()
+        .name("settings-raise".into())
+        .spawn(move || {
+            let mut buf = [0u8; 32];
+            loop {
+                let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n == 0 {
+                    break;
+                }
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                RAISE.store(true, Ordering::SeqCst);
+                if let Some(ctx) = UI_CTX.lock().ok().and_then(|g| g.clone()) {
+                    ctx.request_repaint();
+                }
+            }
+        });
+}
+
+fn raise_if_asked(ctx: &egui::Context) {
+    if let Ok(mut slot) = UI_CTX.lock()
+        && slot.is_none()
+    {
+        *slot = Some(ctx.clone());
+    }
+    if RAISE.swap(false, Ordering::SeqCst) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+}
+
 pub fn run(cfg: Config, paths: Paths) -> Result<()> {
+    install_raise_handler();
     let viewport = egui::ViewportBuilder::default()
         .with_title("Cliptray")
         .with_app_id("cliptray-settings")
@@ -127,6 +213,23 @@ enum ImportNote {
     Err(String),
 }
 
+fn import_at(
+    data_dir: &std::path::Path,
+    source: &std::path::Path,
+) -> Result<crate::icopy::ImportReport> {
+    let mut store = Store::open(data_dir)?;
+    crate::icopy::import(&mut store, source)
+}
+
+/// macOS 拒绝读取其他 App 容器时，`stat` 仍可能成功，真正 `open` 才失败，SQLite 报 error 14。
+fn access_blocked(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("Permission denied")
+        || text.contains("Operation not permitted")
+        || text.contains("unable to open database file")
+        || text.contains("Full Disk Access")
+}
+
 impl SettingsApp {
     fn new(cfg: Config, paths: Paths, lang: Lang, have_cjk: bool) -> Self {
         SettingsApp {
@@ -161,18 +264,41 @@ impl SettingsApp {
             ));
             return;
         };
-        let result = Store::open(&self.paths.data_dir)
-            .and_then(|mut store| crate::icopy::import(&mut store, &source));
-        self.import_note = Some(match result {
-            Ok(report) => {
-                let mut text =
-                    self.lang
-                        .import_summary(report.inserted, report.skipped, report.failed);
-                if !report.failures.is_empty() {
-                    text.push('\n');
-                    text.push_str(&report.failures.join("\n"));
-                }
-                ImportNote::Ok(text)
+        match import_at(&self.paths.data_dir, &source) {
+            Ok(text) => {
+                self.import_note = Some(ImportNote::Ok(self.lang_summary(text)));
+            }
+            Err(e) if access_blocked(&e) => self.import_with_user_pick(&source),
+            Err(e) => self.import_note = Some(ImportNote::Err(format!("{e:#}"))),
+        }
+    }
+
+    fn lang_summary(&self, report: crate::icopy::ImportReport) -> String {
+        let mut text = self
+            .lang
+            .import_summary(report.inserted, report.skipped, report.failed);
+        if !report.failures.is_empty() {
+            text.push('\n');
+            text.push_str(&report.failures.join("\n"));
+        }
+        text
+    }
+
+    /// 直接读被系统拦住时，让用户在打开面板里点一次。点选会把读权限交给这个进程。
+    fn import_with_user_pick(&mut self, source: &std::path::Path) {
+        let Some(picked) =
+            crate::platform::pick_existing(Some(source), self.word(MenuWord::ImportPick))
+        else {
+            self.import_note = Some(ImportNote::Err(
+                self.word(MenuWord::ImportDenied).to_owned(),
+            ));
+            return;
+        };
+        self.import_path = picked.path.display().to_string();
+        self.import_note = Some(match import_at(&self.paths.data_dir, &picked.path) {
+            Ok(report) => ImportNote::Ok(self.lang_summary(report)),
+            Err(e) if access_blocked(&e) => {
+                ImportNote::Err(self.word(MenuWord::ImportDenied).to_owned())
             }
             Err(e) => ImportNote::Err(format!("{e:#}")),
         });
@@ -312,6 +438,12 @@ impl SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        raise_if_asked(ctx);
+        // 窗口被完全挡住时 eframe 不再调用 `ui`。逻辑帧继续预约重绘，才能看到 SIGUSR1。
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.focused_once {
@@ -395,7 +527,6 @@ impl eframe::App for SettingsApp {
                 None => {}
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 }
 

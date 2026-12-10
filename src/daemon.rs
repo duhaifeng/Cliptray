@@ -581,11 +581,19 @@ impl Panel {
 }
 
 fn open_settings(slot: &mut Option<SettingsProc>, exe: &Path, cfg: Option<&Path>) {
-    if let Some(proc) = slot
+    // 窗口还开着就把它叫到前面。以前这里直接 return，进程没退时再点一次什么都不会出现。
+    if let Some(proc) = slot.as_mut()
         && proc.child.try_wait().ok().flatten().is_none()
     {
+        let pid = proc.child.id();
+        // 设置进程在 SIGUSR1 里把自己显示并聚焦。信号在它装上处理函数之前是挡住的，不会把进程杀掉。
+        let _ = unsafe { libc::kill(pid as i32, libc::SIGUSR1) };
+        platform::raise_process(pid);
         return;
     }
+    *slot = None;
+    // 子进程继承这个线程的信号掩码。先挡住 SIGUSR1，等设置进程装好处理函数再放开。
+    let _block_raise = BlockRaiseSignal::new();
     let mut cmd = Process::new(exe);
     if let Some(c) = cfg {
         cmd.arg("--config").arg(c);
@@ -597,6 +605,32 @@ fn open_settings(slot: &mut Option<SettingsProc>, exe: &Path, cfg: Option<&Path>
     match cmd.spawn() {
         Ok(child) => *slot = Some(SettingsProc { child }),
         Err(e) => eprintln!("打开设置窗口失败: {e}"),
+    }
+}
+
+/// 在当前线程挡住 `SIGUSR1`，离开作用域时恢复。只包住 `spawn`，好让子进程继承挡住的状态。
+struct BlockRaiseSignal;
+
+impl BlockRaiseSignal {
+    fn new() -> Self {
+        unsafe {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        BlockRaiseSignal
+    }
+}
+
+impl Drop for BlockRaiseSignal {
+    fn drop(&mut self) {
+        unsafe {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
     }
 }
 

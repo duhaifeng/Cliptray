@@ -184,6 +184,14 @@ impl Lang {
                 "没有找到本机 iCopy 数据。请填写 data.sqlite 的路径，或它所在的目录。",
                 "iCopy data was not found. Enter the path to data.sqlite or its folder.",
             ),
+            MenuWord::ImportPick => (
+                "macOS 不允许直接读取 iCopy 的数据。请选中 data.sqlite，或它所在的文件夹。",
+                "macOS won't let Cliptray read iCopy's data directly. Choose data.sqlite, or the folder that contains it.",
+            ),
+            MenuWord::ImportDenied => (
+                "macOS 不允许 Cliptray 读取 iCopy 的数据目录。请打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，加入 Cliptray 并打开开关，然后重新导入。",
+                "macOS blocked Cliptray from reading iCopy's folder. In System Settings → Privacy & Security → Full Disk Access, enable Cliptray, then import again.",
+            ),
         };
         if self == Lang::Zh { zh } else { en }
     }
@@ -266,6 +274,8 @@ pub enum MenuWord {
     ImportPathHint,
     ImportAction,
     ImportNotFound,
+    ImportPick,
+    ImportDenied,
 }
 
 /// 固定文案，取自 iCopy 本地化表里对应功能的叫法。

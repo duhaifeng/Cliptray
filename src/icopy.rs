@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use plist::{Dictionary, Value};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::model::{Item, strip_style_marks};
 use crate::store::{IMAGE_DIR, Store};
@@ -40,7 +40,11 @@ pub fn default_documents_dir() -> Option<PathBuf> {
 /// 已有的相同内容不改时间；收藏会补上，不会被取消。
 pub fn import(store: &mut Store, source: &Path) -> Result<ImportReport> {
     let (sqlite, documents) = locate(source)?;
-    let conn = Connection::open_with_flags(&sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    // 不在 iCopy 的目录里打开。WAL 库会在旁边建 `-shm`，容器目录经常不允许写入，
+    // SQLite 就报 error 14。拷到临时目录再读，也不锁住 iCopy 正在用的库。
+    let snapshot = DbSnapshot::create()?;
+    snapshot.populate(&sqlite)?;
+    let conn = Connection::open(snapshot.copied(&sqlite))
         .with_context(|| format!("打开 iCopy 数据库失败: {}", sqlite.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let has_table = conn
@@ -94,6 +98,73 @@ pub fn import(store: &mut Store, source: &Path) -> Result<ImportReport> {
         }
     }
     Ok(report)
+}
+
+/// iCopy 数据库的一份临时拷贝。连接关掉之后再删，避免还拿着文件就把目录清掉。
+struct DbSnapshot {
+    dir: PathBuf,
+}
+
+impl DbSnapshot {
+    fn create() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("cliptray-icopy-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).with_context(|| format!("无法创建临时目录 {}", dir.display()))?;
+        Ok(DbSnapshot { dir })
+    }
+
+    fn populate(&self, sqlite: &Path) -> Result<()> {
+        let name = sqlite.file_name().context("iCopy 数据库路径没有文件名")?;
+        copy_db_file(sqlite, &self.dir.join(name))?;
+        // `-shm` 是锁和索引，不能跟着拷；WAL 和回滚日志要一起拷，否则会丢还没写回的记录。
+        for suffix in ["-wal", "-journal"] {
+            let src = sidecar(sqlite, suffix);
+            if src.is_file() {
+                let mut dest_name = name.to_os_string();
+                dest_name.push(suffix);
+                copy_db_file(&src, &self.dir.join(dest_name))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn copied(&self, sqlite: &Path) -> PathBuf {
+        self.dir.join(sqlite.file_name().unwrap_or_default())
+    }
+}
+
+impl Drop for DbSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sidecar(sqlite: &Path, suffix: &str) -> PathBuf {
+    let mut name = sqlite.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    sqlite.with_file_name(name)
+}
+
+fn copy_db_file(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::copy(from, to) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(open_error(from, &err)),
+    }
+}
+
+fn open_error(path: &Path, err: &std::io::Error) -> anyhow::Error {
+    let mut msg = format!("打开 iCopy 数据库失败: {}: {err}", path.display());
+    if cfg!(target_os = "macos") && err.kind() == std::io::ErrorKind::PermissionDenied {
+        msg.push_str(
+            "\nmacOS 不允许 Cliptray 读取这个目录。请打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，加入 Cliptray 并打开开关，然后重新导入。\n\
+             macOS blocked access to this folder. In System Settings → Privacy & Security → Full Disk Access, enable Cliptray, then import again.",
+        );
+    }
+    anyhow::anyhow!(msg)
 }
 
 fn locate(source: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -955,6 +1026,99 @@ mod tests {
         let report = import(&mut store, dir.path()).unwrap();
         assert_eq!(report.inserted, 1, "{:?}", report.failures);
         assert_eq!(store.latest().unwrap().unwrap().text.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn wal_database_in_a_read_only_folder_still_imports() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+            .unwrap();
+            conn.execute_batch(
+                "pragma journal_mode=wal;
+                 pragma wal_autocheckpoint=0;
+                 create table t_data (
+                    id integer primary key autoincrement,
+                    pastetype integer,
+                    sourcetype string,
+                    text string,
+                    filepath string,
+                    createtime double,
+                    data blob,
+                    favorite integer
+                 );",
+            )
+            .unwrap();
+            insert_row(
+                &conn,
+                0,
+                "public.utf8-plain-text",
+                "from-wal",
+                "",
+                1.0,
+                &[],
+                0,
+            );
+        }
+        // 关掉连接后 WAL 还在，但 -shm 是临时锁文件。目录改成不可写，只读打开就建不出 -shm。
+        let _ = std::fs::remove_file(dir.path().join("data.sqlite-shm"));
+        let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(dir.path(), perms).unwrap();
+        let _restore = RestoreMode(dir.path().to_owned());
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(store_dir.path()).unwrap();
+        let report = import(&mut store, dir.path()).unwrap();
+        assert_eq!(report.inserted, 1, "{:?}", report.failures);
+        assert_eq!(
+            store.latest().unwrap().unwrap().text.as_deref(),
+            Some("from-wal")
+        );
+    }
+
+    struct RestoreMode(std::path::PathBuf);
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&self.0) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&self.0, perms);
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_database_mentions_full_disk_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data.sqlite");
+        std::fs::write(&db_path, b"not a database").unwrap();
+        let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&db_path, perms).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(store_dir.path()).unwrap();
+        let err = import(&mut store, dir.path()).unwrap_err();
+        let mut restore = std::fs::metadata(&db_path).unwrap().permissions();
+        restore.set_mode(0o644);
+        std::fs::set_permissions(&db_path, restore).unwrap();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("Permission denied") || text.contains("Operation not permitted"),
+            "{text}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(text.contains("Full Disk Access"), "{text}");
     }
 
     #[test]

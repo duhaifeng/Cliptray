@@ -376,6 +376,187 @@ unsafe extern "C" {
     fn objc_msgSend();
 }
 
+/// 让用户选一个已有文件或目录，并尽量保住这次选择的安全作用域。必须在主线程调用。
+pub fn pick_existing(initial: Option<&Path>, message: &str) -> Option<super::PickedPath> {
+    use std::ffi::{CStr, CString, c_char};
+    type ClassMsg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type WithStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+    type WithObj = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    type WithBool = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+    type Run = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    type Count = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+    type At = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+    type Start = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8;
+    type Utf8 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+    unsafe {
+        let nsstring = objc_getClass(c"NSString".as_ptr());
+        let nsurl = objc_getClass(c"NSURL".as_ptr());
+        let panel_cls = objc_getClass(c"NSOpenPanel".as_ptr());
+        if nsstring.is_null() || nsurl.is_null() || panel_cls.is_null() {
+            return None;
+        }
+        let class_msg: ClassMsg = std::mem::transmute(objc_msgSend as *const ());
+        let with_str: WithStr = std::mem::transmute(objc_msgSend as *const ());
+        let with_obj: WithObj = std::mem::transmute(objc_msgSend as *const ());
+        let with_bool: WithBool = std::mem::transmute(objc_msgSend as *const ());
+        let run: Run = std::mem::transmute(objc_msgSend as *const ());
+        let count: Count = std::mem::transmute(objc_msgSend as *const ());
+        let at: At = std::mem::transmute(objc_msgSend as *const ());
+        let start: Start = std::mem::transmute(objc_msgSend as *const ());
+        let utf8: Utf8 = std::mem::transmute(objc_msgSend as *const ());
+
+        let panel = class_msg(panel_cls, sel_registerName(c"openPanel".as_ptr()));
+        if panel.is_null() {
+            return None;
+        }
+        with_bool(panel, sel_registerName(c"setCanChooseFiles:".as_ptr()), 1);
+        with_bool(
+            panel,
+            sel_registerName(c"setCanChooseDirectories:".as_ptr()),
+            1,
+        );
+        with_bool(
+            panel,
+            sel_registerName(c"setAllowsMultipleSelection:".as_ptr()),
+            0,
+        );
+        let message = CString::new(message).unwrap_or_else(|_| CString::new("").unwrap());
+        let message_ns = with_str(
+            nsstring,
+            sel_registerName(c"stringWithUTF8String:".as_ptr()),
+            message.as_ptr(),
+        );
+        if !message_ns.is_null() {
+            with_obj(panel, sel_registerName(c"setMessage:".as_ptr()), message_ns);
+        }
+        if let Some(initial) = initial {
+            let dir = if initial.is_dir() {
+                initial.to_owned()
+            } else {
+                initial.parent().unwrap_or(initial).to_owned()
+            };
+            if let Some(text) = dir.to_str()
+                && let Ok(c_dir) = CString::new(text)
+            {
+                let dir_ns = with_str(
+                    nsstring,
+                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                    c_dir.as_ptr(),
+                );
+                if !dir_ns.is_null() {
+                    type MakeUrl =
+                        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+                    let make_url: MakeUrl = std::mem::transmute(objc_msgSend as *const ());
+                    let url = make_url(
+                        nsurl,
+                        sel_registerName(c"fileURLWithPath:".as_ptr()),
+                        dir_ns,
+                    );
+                    if !url.is_null() {
+                        with_obj(panel, sel_registerName(c"setDirectoryURL:".as_ptr()), url);
+                    }
+                }
+            }
+        }
+        // Accessory 进程不激活的话，打开面板会落到别的窗口后面。
+        let app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if !app_cls.is_null() {
+            let app = class_msg(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if !app.is_null() {
+                type Activate = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+                let activate: Activate = std::mem::transmute(objc_msgSend as *const ());
+                activate(
+                    app,
+                    sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+                    1,
+                );
+            }
+        }
+        // NSModalResponseOK == 1
+        if run(panel, sel_registerName(c"runModal".as_ptr())) != 1 {
+            return None;
+        }
+        let urls = class_msg(panel, sel_registerName(c"URLs".as_ptr()));
+        if urls.is_null() || count(urls, sel_registerName(c"count".as_ptr())) == 0 {
+            return None;
+        }
+        let url = at(urls, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
+        if url.is_null() {
+            return None;
+        }
+        let path_ns = class_msg(url, sel_registerName(c"path".as_ptr()));
+        if path_ns.is_null() {
+            return None;
+        }
+        let bytes = utf8(path_ns, sel_registerName(c"UTF8String".as_ptr()));
+        if bytes.is_null() {
+            return None;
+        }
+        let path = PathBuf::from(CStr::from_ptr(bytes).to_string_lossy().as_ref());
+        let access = if start(
+            url,
+            sel_registerName(c"startAccessingSecurityScopedResource".as_ptr()),
+        ) != 0
+        {
+            let retained = class_msg(url, sel_registerName(c"retain".as_ptr()));
+            if retained.is_null() { url } else { retained }
+        } else {
+            std::ptr::null_mut()
+        };
+        Some(super::PickedPath { path, access })
+    }
+}
+
+/// 结束 [`pick_existing`] 保住的安全作用域并释放 NSURL。
+pub fn end_security_scope(url: *mut c_void) {
+    if url.is_null() {
+        return;
+    }
+    type NoArg = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    unsafe {
+        let no_arg: NoArg = std::mem::transmute(objc_msgSend as *const ());
+        no_arg(
+            url,
+            sel_registerName(c"stopAccessingSecurityScopedResource".as_ptr()),
+        );
+        no_arg(url, sel_registerName(c"release".as_ptr()));
+    }
+}
+
+/// 把另一个进程的窗口带到前面。`NSRunningApplication` 可以从任意线程调用。
+///
+/// `activateIgnoringOtherApps` 在 macOS 14 之后被标成弃用，但 Accessory 进程单靠
+/// `activateAllWindows` 抬不到别的应用前面，两个标志一起用。
+pub fn raise_process(pid: u32) {
+    type WithPid = unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void;
+    type NoArg = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type WithOpts = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> u8;
+    unsafe {
+        let class = objc_getClass(c"NSRunningApplication".as_ptr());
+        if class.is_null() {
+            return;
+        }
+        let with_pid: WithPid = std::mem::transmute(objc_msgSend as *const ());
+        let app = with_pid(
+            class,
+            sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()),
+            pid as i32,
+        );
+        if app.is_null() {
+            return;
+        }
+        let no_arg: NoArg = std::mem::transmute(objc_msgSend as *const ());
+        no_arg(app, sel_registerName(c"unhide".as_ptr()));
+        // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2)
+        let activate: WithOpts = std::mem::transmute(objc_msgSend as *const ());
+        let _ = activate(
+            app,
+            sel_registerName(c"activateWithOptions:".as_ptr()),
+            1 | 2,
+        );
+    }
+}
+
 /// 让出前台：`[NSApp hide:]`，系统会把前台还给之前的应用。
 ///
 /// 常驻面板只是把窗口藏起来，应用本身仍是前台，之后模拟的 ⌘V 会发给自己；
