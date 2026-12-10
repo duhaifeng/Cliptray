@@ -1,4 +1,7 @@
-//! 历史选择面板：一个短命的 egui 窗口，选完把结果交还给调用方（守护进程）。
+//! 历史选择面板：一个 egui 窗口，选完把结果交还给调用方（守护进程）。
+//!
+//! 有两种运行方式：`run` 每次打开都新起一个进程，选完退出；`run_resident` 进程常驻、窗口隐藏，
+//! 守护进程要显示时只发一条命令。后者省掉创建窗口与 GL 上下文的 200ms 以上，热键响应明显更快。
 //!
 //! 面板仿照 iCopy 的横向剪切板：屏幕底部、与屏幕同宽、高 350 点的圆角条。
 
@@ -8,14 +11,16 @@ pub mod state;
 mod theme;
 
 use std::cell::RefCell;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
 
 use crate::config::Config;
-use crate::ipc::Pick;
+use crate::ipc::{PanelCommand, Pick};
 use crate::model::Tag;
 use crate::platform;
 use crate::store::Store;
@@ -64,6 +69,45 @@ pub struct Locations {
 
 /// 打开面板并等待用户选择。`None` 表示取消（Esc / 失去焦点 / 关闭）。
 pub fn run(cfg: Config, store: Store, data_dir: &Path, config_file: &Path) -> Result<Option<Pick>> {
+    run_with(cfg, store, data_dir, config_file, false)
+}
+
+/// 常驻运行：窗口先隐藏，按 stdin 里的命令显示 / 隐藏，每次显示结束往 stdout 回一行
+/// （见 [`crate::ipc::PanelCommand`] / [`crate::ipc::PanelReply`]）。stdin 关闭（守护进程退出）时进程退出。
+pub fn run_resident(cfg: Config, store: Store, data_dir: &Path, config_file: &Path) -> Result<()> {
+    run_with(cfg, store, data_dir, config_file, true).map(|_| ())
+}
+
+/// 在后台线程里读守护进程的命令；每来一条就唤醒 UI 线程（隐藏的窗口不会自己重绘）。
+fn spawn_command_reader(ctx: egui::Context) -> Receiver<PanelCommand> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("panel-commands".into())
+        .spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let Some(cmd) = PanelCommand::parse(&line) else {
+                    continue;
+                };
+                if tx.send(cmd).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+            // 守护进程走了（或关了管道）：常驻的面板没有继续存在的意义，也没有需要收尾的状态。
+            std::process::exit(0);
+        })
+        .expect("启动面板命令线程");
+    rx
+}
+
+fn run_with(
+    cfg: Config,
+    store: Store,
+    data_dir: &Path,
+    config_file: &Path,
+    resident: bool,
+) -> Result<Option<Pick>> {
     // 拿不到屏幕尺寸（Wayland）时先给一个常见尺寸，第一帧再按 egui 报告的显示器尺寸调整。
     let screen = platform::main_screen_size().unwrap_or((1440.0, 900.0));
     let insets = platform::work_area_insets().map_or((0.0, 0.0, 0.0), |(l, r, _, b)| (l, r, b));
@@ -77,6 +121,7 @@ pub fn run(cfg: Config, store: Store, data_dir: &Path, config_file: &Path) -> Re
         .with_transparent(true)
         .with_resizable(false)
         .with_always_on_top()
+        .with_visible(!resident)
         .with_taskbar(false);
     let options = eframe::NativeOptions {
         viewport,
@@ -105,13 +150,11 @@ pub fn run(cfg: Config, store: Store, data_dir: &Path, config_file: &Path) -> Re
         Box::new(move |cc| {
             #[cfg(target_os = "macos")]
             raise_above_dock(cc);
-            Ok(Box::new(app::PickerApp::new(
-                &cc.egui_ctx,
-                st,
-                cfg,
-                locations,
-                out,
-            )))
+            let mut app = app::PickerApp::new(&cc.egui_ctx, st, cfg, locations, out);
+            if resident {
+                app.make_resident(spawn_command_reader(cc.egui_ctx.clone()));
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow!("无法打开选择面板: {e}"))?;

@@ -1,12 +1,14 @@
 //! 常驻守护进程。
 //!
 //! 单线程拥有剪切板、历史库和监控状态；热键线程、IPC 线程只把事件送进同一个通道。
-//! 选择面板是独立的短命子进程：Linux 的剪切板内容归写入它的进程所有，进程退出内容就没了，
+//! 选择面板是独立的子进程：Linux 的剪切板内容归写入它的进程所有，进程退出内容就没了，
 //! 所以“把选中的条目写进剪切板”必须由常驻的守护进程来做，面板只负责返回选择。
+//! 面板进程要么每次打开现起（`resident_panel = false`），要么常驻并隐藏、需要时发命令显示
+//! （默认于 macOS：省掉每次创建窗口与 GL 上下文的 200ms 以上）。
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Stdio};
+use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -18,7 +20,7 @@ use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{Action, Config, Paths};
 use crate::hotkey::HotkeySpec;
 use crate::i18n::{Lang, MenuWord};
-use crate::ipc::{self, Command, Pick, Request};
+use crate::ipc::{self, Command, PanelCommand, PanelReply, Pick, Request};
 use crate::monitor::{
     ActiveApp, Captured, Monitor, SkipReason, apply_outgoing_filters, item_to_content,
 };
@@ -134,12 +136,16 @@ enum Event {
     Hotkey,
     Menu(MenuAction),
     Ipc(Request),
-    PickerDone { generation: u64, output: String },
-}
-
-struct PickerProc {
-    child: Child,
-    generation: u64,
+    /// 常驻面板在 stdout 上写了一行。
+    PickerReply {
+        generation: u64,
+        line: String,
+    },
+    /// 面板进程的输出结束了（进程退出）。非常驻面板的全部输出在 `output` 里。
+    PickerDone {
+        generation: u64,
+        output: String,
+    },
 }
 
 struct SettingsProc {
@@ -231,30 +237,19 @@ fn run_inner(
     );
 
     let exe = std::env::current_exe().context("无法确定自身路径")?;
-    let mut picker: Option<PickerProc> = None;
+    let mut panel = Panel::new(exe.clone(), config_override.clone(), tx.clone());
+    panel.resident = core.cfg.resident_panel;
+    panel.prewarm();
     let mut settings: Option<SettingsProc> = None;
-    let mut generation = 0u64;
     let mut last_tick = Instant::now();
     let mut last_maintenance = Instant::now();
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
         let wait = poll.saturating_sub(last_tick.elapsed());
         match rx.recv_timeout(wait) {
-            Ok(Event::Hotkey) => toggle(
-                &mut picker,
-                &mut generation,
-                &exe,
-                config_override.as_deref(),
-                &tx,
-            ),
+            Ok(Event::Hotkey) => panel.toggle(),
             Ok(Event::Menu(action)) => match action {
-                MenuAction::Toggle => toggle(
-                    &mut picker,
-                    &mut generation,
-                    &exe,
-                    config_override.as_deref(),
-                    &tx,
-                ),
+                MenuAction::Toggle => panel.toggle(),
                 MenuAction::Settings => {
                     open_settings(&mut settings, &exe, config_override.as_deref())
                 }
@@ -263,36 +258,22 @@ fn run_inner(
             Ok(Event::Ipc((cmd, reply))) => {
                 let text = match cmd {
                     Command::Toggle => {
-                        toggle(
-                            &mut picker,
-                            &mut generation,
-                            &exe,
-                            config_override.as_deref(),
-                            &tx,
-                        );
+                        panel.toggle();
                         "ok".to_owned()
                     }
                     Command::Show => {
-                        if picker.is_none() {
-                            open(
-                                &mut picker,
-                                &mut generation,
-                                &exe,
-                                config_override.as_deref(),
-                                &tx,
-                            );
-                        }
+                        panel.show();
                         "ok".to_owned()
                     }
                     Command::Hide => {
-                        close(&mut picker);
+                        panel.hide();
                         "ok".to_owned()
                     }
                     Command::Status => format!(
                         "running hotkey={} items={} picker={}",
                         core.cfg.hotkey,
                         core.store.count().unwrap_or(-1),
-                        if picker.is_some() { "open" } else { "closed" }
+                        if panel.is_open() { "open" } else { "closed" }
                     ),
                     Command::Quit => {
                         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -302,28 +283,26 @@ fn run_inner(
                         open_settings(&mut settings, &exe, config_override.as_deref());
                         "ok".to_owned()
                     }
-                    Command::Reload => reload(&mut core, paths, &tray_tx),
+                    Command::Reload => {
+                        let before = core.cfg.clone();
+                        let text = reload(&mut core, paths, &tray_tx);
+                        // 面板进程读的是启动时的配置；配置变了就让它按新配置重启。
+                        if core.cfg != before {
+                            panel.restart(core.cfg.resident_panel);
+                        }
+                        text
+                    }
                 };
                 let _ = reply.send(text);
             }
-            Ok(Event::PickerDone {
-                generation: g,
-                output,
-            }) => {
-                // 只处理当前这一代面板；被 toggle 关掉的旧面板的输出直接丢弃。
-                if picker.as_ref().is_some_and(|p| p.generation == g) {
-                    if let Some(mut p) = picker.take() {
-                        let _ = p.child.wait();
-                    }
-                    match serde_json::from_str::<Pick>(output.trim()) {
-                        Ok(pick) => {
-                            if let Err(e) = core.apply_pick(&pick, now_secs()) {
-                                eprintln!("{e:#}");
-                            }
-                        }
-                        Err(_) if output.trim().is_empty() => {}
-                        Err(e) => eprintln!("面板返回了无法解析的内容: {e}"),
-                    }
+            Ok(Event::PickerReply { generation, line }) => {
+                if let Some(pick) = panel.on_reply(generation, &line) {
+                    apply(&mut core, &pick);
+                }
+            }
+            Ok(Event::PickerDone { generation, output }) => {
+                if let Some(pick) = panel.on_exit(generation, &output) {
+                    apply(&mut core, &pick);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -340,7 +319,7 @@ fn run_inner(
         }
     }
 
-    close(&mut picker);
+    panel.shutdown();
     close_settings(&mut settings);
     eprintln!("Cliptray 守护进程已退出");
     Ok(())
@@ -360,61 +339,244 @@ fn bridge<T: Send + 'static>(
     });
 }
 
-fn toggle(
-    picker: &mut Option<PickerProc>,
-    generation: &mut u64,
-    exe: &Path,
-    cfg: Option<&Path>,
-    tx: &Sender<Event>,
-) {
-    if picker.is_some() {
-        close(picker);
-    } else {
-        open(picker, generation, exe, cfg, tx);
+fn apply(core: &mut Core<impl ClipboardBackend>, pick: &Pick) {
+    if let Err(e) = core.apply_pick(pick, now_secs()) {
+        eprintln!("{e:#}");
     }
 }
 
-fn open(
-    picker: &mut Option<PickerProc>,
-    generation: &mut u64,
-    exe: &Path,
-    cfg: Option<&Path>,
-    tx: &Sender<Event>,
-) {
-    let mut cmd = Process::new(exe);
-    if let Some(c) = cfg {
-        cmd.arg("--config").arg(c);
+/// 常驻面板的显示会话账本：只认“当前这一次显示”的回复。
+///
+/// 回复晚到、重复，或属于已被守护进程隐藏掉的那一次，都要丢掉，
+/// 否则上一次的选择会在下一次打开时被当成新的粘贴。
+#[derive(Default)]
+struct Sessions {
+    current: u64,
+    shown: bool,
+}
+
+impl Sessions {
+    /// 开始新的一次显示，返回它的会话号。
+    fn start(&mut self) -> u64 {
+        self.current += 1;
+        self.shown = true;
+        self.current
     }
-    cmd.arg("pick").stdin(Stdio::null()).stdout(Stdio::piped());
-    platform::prefer_x11_window(&mut cmd);
-    match cmd.spawn() {
-        Ok(mut child) => {
-            *generation += 1;
-            let g = *generation;
-            if let Some(mut out) = child.stdout.take() {
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let mut s = String::new();
-                    let _ = out.read_to_string(&mut s);
-                    let _ = tx.send(Event::PickerDone {
-                        generation: g,
-                        output: s,
-                    });
-                });
+
+    /// 结束当前显示；返回之前是否在显示。
+    fn stop(&mut self) -> bool {
+        std::mem::replace(&mut self.shown, false)
+    }
+
+    /// 面板回报一次显示结束：属于当前会话才有效，并结束这次显示。
+    fn accept(&mut self, reply: PanelReply) -> Option<Pick> {
+        if self.shown && reply.session == self.current {
+            self.shown = false;
+            reply.pick
+        } else {
+            None
+        }
+    }
+}
+
+struct PickerProc {
+    child: Child,
+    /// 仅常驻面板有：写命令用。
+    stdin: Option<ChildStdin>,
+}
+
+/// 选择面板子进程的管理。
+struct Panel {
+    exe: PathBuf,
+    config: Option<PathBuf>,
+    tx: Sender<Event>,
+    /// 面板是否常驻（`resident_panel`）。
+    resident: bool,
+    proc: Option<PickerProc>,
+    /// 递增的进程代：被换掉的旧进程晚到的输出据此丢弃。
+    generation: u64,
+    sessions: Sessions,
+}
+
+impl Panel {
+    fn new(exe: PathBuf, config: Option<PathBuf>, tx: Sender<Event>) -> Self {
+        Panel {
+            exe,
+            config,
+            tx,
+            resident: false,
+            proc: None,
+            generation: 0,
+            sessions: Sessions::default(),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        if self.resident {
+            self.sessions.shown
+        } else {
+            self.proc.is_some()
+        }
+    }
+
+    fn toggle(&mut self) {
+        if self.is_open() {
+            self.hide();
+        } else {
+            self.show();
+        }
+    }
+
+    /// 常驻模式下提前把面板进程起好（此时窗口是隐藏的），第一次按热键就不用再等它启动。
+    fn prewarm(&mut self) {
+        if self.resident && self.proc.is_none() {
+            self.spawn();
+        }
+    }
+
+    fn show(&mut self) {
+        if !self.resident {
+            if self.proc.is_none() {
+                self.spawn();
             }
-            *picker = Some(PickerProc {
-                child,
-                generation: g,
+            return;
+        }
+        if self.sessions.shown {
+            return;
+        }
+        // 常驻进程可能已经没了（被杀、崩溃）：丢掉重起，最多试两次。
+        for _ in 0..2 {
+            if self.proc.is_none() && !self.spawn() {
+                return;
+            }
+            let session = self.sessions.start();
+            if self.send(PanelCommand::Show(session)) {
+                return;
+            }
+            self.sessions.stop();
+            self.drop_proc();
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.resident {
+            if self.sessions.stop() {
+                self.send(PanelCommand::Hide);
+            }
+        } else {
+            self.drop_proc();
+        }
+    }
+
+    /// 面板读的是启动时的配置；配置变了就按新配置重启（可能同时切换常驻 / 非常驻）。
+    fn restart(&mut self, resident: bool) {
+        self.drop_proc();
+        self.sessions.stop();
+        self.resident = resident;
+        self.prewarm();
+    }
+
+    fn shutdown(&mut self) {
+        self.drop_proc();
+    }
+
+    /// 常驻面板写回一行；返回需要执行的选择。
+    fn on_reply(&mut self, generation: u64, line: &str) -> Option<Pick> {
+        if generation != self.generation || self.proc.is_none() {
+            return None;
+        }
+        let Some(reply) = PanelReply::parse(line) else {
+            eprintln!("面板返回了无法解析的内容: {line:?}");
+            return None;
+        };
+        self.sessions.accept(reply)
+    }
+
+    /// 面板进程的输出结束了。非常驻面板的输出就是选择结果；常驻面板的退出则记下来，下次显示时重起。
+    fn on_exit(&mut self, generation: u64, output: &str) -> Option<Pick> {
+        if generation != self.generation {
+            return None;
+        }
+        let mut proc = self.proc.take()?;
+        let _ = proc.child.wait();
+        if self.resident {
+            self.sessions.stop();
+            eprintln!("常驻面板进程已退出，下次唤出时会重新启动");
+            return None;
+        }
+        match serde_json::from_str::<Pick>(output.trim()) {
+            Ok(pick) => Some(pick),
+            Err(_) if output.trim().is_empty() => None,
+            Err(e) => {
+                eprintln!("面板返回了无法解析的内容: {e}");
+                None
+            }
+        }
+    }
+
+    fn send(&mut self, cmd: PanelCommand) -> bool {
+        let Some(stdin) = self.proc.as_mut().and_then(|p| p.stdin.as_mut()) else {
+            return false;
+        };
+        writeln!(stdin, "{}", cmd.to_line())
+            .and_then(|()| stdin.flush())
+            .is_ok()
+    }
+
+    fn drop_proc(&mut self) {
+        if let Some(mut p) = self.proc.take() {
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+        }
+    }
+
+    fn spawn(&mut self) -> bool {
+        let mut cmd = Process::new(&self.exe);
+        if let Some(c) = &self.config {
+            cmd.arg("--config").arg(c);
+        }
+        cmd.arg("pick").stdout(Stdio::piped());
+        if self.resident {
+            cmd.arg("--resident").stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        platform::prefer_x11_window(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("启动选择面板失败: {e}");
+                return false;
+            }
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        if let Some(out) = child.stdout.take() {
+            let tx = self.tx.clone();
+            let resident = self.resident;
+            std::thread::spawn(move || {
+                if resident {
+                    for line in BufReader::new(out).lines().map_while(|l| l.ok()) {
+                        if tx.send(Event::PickerReply { generation, line }).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(Event::PickerDone {
+                        generation,
+                        output: String::new(),
+                    });
+                } else {
+                    let mut output = String::new();
+                    let _ = { out }.read_to_string(&mut output);
+                    let _ = tx.send(Event::PickerDone { generation, output });
+                }
             });
         }
-        Err(e) => eprintln!("启动选择面板失败: {e}"),
-    }
-}
-
-fn close(picker: &mut Option<PickerProc>) {
-    if let Some(mut p) = picker.take() {
-        let _ = p.child.kill();
-        let _ = p.child.wait();
+        self.proc = Some(PickerProc {
+            stdin: child.stdin.take(),
+            child,
+        });
+        true
     }
 }
 
@@ -517,6 +679,50 @@ mod tests {
     use crate::clipboard::testing::MemoryClipboard;
     use crate::model::{Item, Transform};
     use crate::monitor::NoActiveApp;
+
+    fn reply(session: u64, id: Option<i64>) -> PanelReply {
+        PanelReply {
+            session,
+            pick: id.map(|id| Pick {
+                id,
+                action: Action::Paste,
+                plain: false,
+                transform: Transform::None,
+            }),
+        }
+    }
+
+    #[test]
+    fn sessions_accept_only_the_current_shown_session() {
+        let mut s = Sessions::default();
+        // 没显示过就来的回复一律丢弃。
+        assert!(s.accept(reply(1, Some(7))).is_none());
+
+        let n = s.start();
+        assert!(s.shown);
+        assert_eq!(s.accept(reply(n, Some(7))).map(|p| p.id), Some(7));
+        assert!(!s.shown, "一次显示只认一次回复");
+        assert!(
+            s.accept(reply(n, Some(7))).is_none(),
+            "重复的回复不能再粘贴一次"
+        );
+    }
+
+    #[test]
+    fn sessions_drop_replies_from_a_session_that_was_hidden_by_the_daemon() {
+        let mut s = Sessions::default();
+        let first = s.start();
+        assert!(s.stop(), "stop 返回之前是否在显示");
+        assert!(!s.stop());
+        // 守护进程隐藏后马上又显示了一次；面板对上一次的回复晚到。
+        let second = s.start();
+        assert_ne!(first, second);
+        assert!(s.accept(reply(first, Some(1))).is_none());
+        assert!(s.shown, "过期的回复不能结束新的一次显示");
+        // 取消的回复同样结束这一次显示，但没有选择可执行。
+        assert!(s.accept(reply(second, None)).is_none());
+        assert!(!s.shown);
+    }
 
     fn core(paste_log: Rc<RefCell<Vec<String>>>) -> (tempfile::TempDir, Core<MemoryClipboard>) {
         let d = tempfile::tempdir().unwrap();

@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -21,7 +22,7 @@ use super::{Locations, fonts, save_last_tag};
 use crate::appicon;
 use crate::config::{Action, ClickAction, Config};
 use crate::i18n::{self, Lang, Text};
-use crate::ipc::Pick;
+use crate::ipc::{PanelCommand, PanelReply, Pick};
 use crate::model::{Item, ItemKind, Tag, Transform};
 use crate::store::{Store, now_secs};
 
@@ -70,6 +71,14 @@ struct Meta {
     missing: bool,
 }
 
+/// 常驻模式：窗口一直存在，只在守护进程要求时显示，选完就隐藏而不是退出。
+struct Resident {
+    commands: Receiver<PanelCommand>,
+    /// 当前（或最近一次）显示的会话号，回复里原样带回。
+    session: u64,
+    shown: bool,
+}
+
 pub struct PickerApp {
     st: PickerState,
     cfg: Config,
@@ -90,6 +99,7 @@ pub struct PickerApp {
     was_focused: bool,
     placed: bool,
     done: bool,
+    resident: Option<Resident>,
 }
 
 fn search_id() -> Id {
@@ -130,7 +140,18 @@ impl PickerApp {
             was_focused: false,
             placed: false,
             done: false,
+            resident: None,
         }
+    }
+
+    /// 切到常驻模式：此后窗口保持隐藏，直到 `commands` 里来了 `Show`。
+    pub fn make_resident(&mut self, commands: Receiver<PanelCommand>) {
+        self.done = true;
+        self.resident = Some(Resident {
+            commands,
+            session: 0,
+            shown: false,
+        });
     }
 
     fn finish(&mut self, ctx: &egui::Context, pick: Option<Pick>) {
@@ -138,8 +159,73 @@ impl PickerApp {
             return;
         }
         save_last_tag(&self.loc.data_dir, self.st.tag);
+        if let Some(r) = self.resident.as_mut() {
+            // 不论怎么结束都恰好回一行，守护进程靠它知道这一次显示结束了。
+            if std::mem::replace(&mut r.shown, false) {
+                use std::io::Write;
+                let line = PanelReply {
+                    session: r.session,
+                    pick,
+                }
+                .to_line();
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                // 窗口藏起来后应用仍是前台；让出前台，守护进程随后模拟的 ⌘V 才会发给原来的应用。
+                crate::platform::yield_focus();
+            }
+            return;
+        }
         *self.result.borrow_mut() = pick;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 处理守护进程发来的显示 / 隐藏命令。
+    fn poll_commands(&mut self, ctx: &egui::Context) {
+        while let Some(cmd) = self
+            .resident
+            .as_ref()
+            .and_then(|r| r.commands.try_recv().ok())
+        {
+            match cmd {
+                PanelCommand::Show(session) => self.begin_session(ctx, session),
+                PanelCommand::Hide => self.finish(ctx, None),
+            }
+        }
+    }
+
+    /// 把面板还原成“刚打开”的样子再显示出来。
+    fn begin_session(&mut self, ctx: &egui::Context, session: u64) {
+        let Some(r) = self.resident.as_mut() else {
+            return;
+        };
+        r.session = session;
+        r.shown = true;
+        self.done = false;
+        self.placed = false;
+        self.opened = Instant::now();
+        self.was_focused = false;
+        self.focus_search = false;
+        self.confirm = None;
+        self.error = None;
+        self.scroll = 0.0;
+        self.reveal_selected = true;
+        self.plain = self.cfg.paste_plain_text;
+        // 条目可能在两次显示之间被改过、删过；缩略图缓存按 id 记，太大时整体丢掉。
+        self.meta.clear();
+        if self.thumbs.len() > 300 {
+            self.thumbs.clear();
+        }
+        let tag = self
+            .cfg
+            .opening_tag(super::load_last_tag(&self.loc.data_dir));
+        if let Err(e) = self.st.reopen(tag) {
+            self.error = Some(format!("{e:#}"));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn pick(&mut self, ctx: &egui::Context, idx: usize, action: Action) {
@@ -693,7 +779,17 @@ impl PickerApp {
 
 impl eframe::App for PickerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.resident.as_ref().is_some_and(|r| !r.shown) {
+            return;
+        }
         self.show(ui);
+    }
+
+    /// 窗口隐藏时 eframe 不会跑 `ui`，只跑这里，所以显示 / 隐藏命令在这里处理。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.resident.is_some() {
+            self.poll_commands(ctx);
+        }
     }
 
     /// 窗口透明，圆角外露出桌面。
@@ -1471,6 +1567,40 @@ mod tests {
 
     fn card_center(idx: usize) -> Pos2 {
         pos2(t::card_x(idx) + t::CARD / 2.0, t::CARD_TOP + 100.0)
+    }
+
+    #[test]
+    fn resident_panel_starts_hidden_and_a_show_command_resets_it_to_freshly_opened() {
+        let mut h = Harness::new(cfg(), &["one", "two", "three"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.make_resident(rx);
+        assert!(h.app.done, "常驻面板创建后是隐藏的");
+
+        // 上一次显示留下的状态：换了分类、选中别的卡片、输入了搜索词、勾了纯文本。
+        h.app.done = false;
+        h.press(Key::ArrowRight, Modifiers::NONE);
+        h.press(Key::ArrowDown, Modifiers::NONE);
+        h.app.plain = !h.app.plain;
+        h.app.scroll = 500.0;
+        h.app.confirm = Some(Confirm::Clear {
+            keep_favorites: false,
+        });
+        h.app.done = true;
+
+        tx.send(PanelCommand::Show(7)).unwrap();
+        h.app.poll_commands(&h.ctx);
+
+        let r = h.app.resident.as_ref().unwrap();
+        assert!(r.shown);
+        assert_eq!(r.session, 7);
+        assert!(!h.app.done);
+        assert!(h.app.confirm.is_none());
+        assert_eq!(h.app.scroll, 0.0);
+        assert_eq!(h.app.plain, h.app.cfg.paste_plain_text);
+        assert_eq!(h.app.st.tag, h.app.cfg.opening_tag(None));
+        assert_eq!(h.app.st.selected, 0);
+        assert_eq!(h.selected_text().as_deref(), Some("three"));
+        assert!(!h.frame(vec![]), "常驻面板绝不请求关闭窗口");
     }
 
     #[test]

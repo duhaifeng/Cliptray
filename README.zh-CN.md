@@ -12,7 +12,7 @@ Cliptray 记住你复制过的内容，并在屏幕底部铺成一排卡片。�
 
 ## 安装
 
-**macOS（Apple Silicon）。** 从[最新 Release](https://github.com/duhaifeng/Cliptray/releases/latest) 下载 `Cliptray_0.1.1_macos_arm64.zip`，解压后打开 `Cliptray.app`。
+**macOS（Apple Silicon）。** 从[最新 Release](https://github.com/duhaifeng/Cliptray/releases/latest) 下载 `Cliptray_0.1.3_macos_arm64.zip`，解压后打开 `Cliptray.app`。
 
 如果打不开，是系统给下载文件加了隔离标记。在 `Cliptray.app` 所在目录执行下面的命令，然后再打开：
 
@@ -102,6 +102,7 @@ confirm_delete = true
 auto_hide = true              # 操作完成后关闭面板
 show_status_item = true
 launch_at_startup = false     # 下次登录时启动。macOS 写 LaunchAgent，Linux 写 XDG autostart
+resident_panel = true         # 面板进程常驻（隐藏），热键一按就显示。默认：macOS 开，Linux 关
 ```
 
 历史在 `~/.local/share/cliptray/`：`data.sqlite`、放图片的 `tempFiles/`、来源应用图标 `icons/`，以及上次分类 `last_tag`。
@@ -129,7 +130,9 @@ cargo test
 
 `./restart.sh [--release]` 停掉本仓库编译出来的守护进程，重新编译并启动。
 
-守护进程持有剪切板和历史库。面板是一个短命子进程：在 Linux 上，剪切板内容属于写入它的进程，那个进程一退出内容就没了，所以选中的项由守护进程写回并粘贴。面板只把选择交回去。
+守护进程持有剪切板和历史库。面板是单独的子进程：在 Linux 上，剪切板内容属于写入它的进程，那个进程一退出内容就没了，所以选中的项由守护进程写回并粘贴。面板只把选择交回去。
+
+创建窗口和 GL 上下文要 200 毫秒以上，所以 `resident_panel = true` 时面板进程随守护进程一起启动并保持隐藏：热键只需往它的 stdin 写一行 `show`，选择、取消或被守护进程隐藏时它再往 stdout 回一行。闲置时占用约 80 MB 内存、不占 CPU，按下热键约 30 毫秒后面板就出现。设为 `false` 则每次打开都新起一个进程。改配置会重启面板进程；它意外退出时守护进程会在下次唤出时重新拉起。
 
 相对 iCopy 没有做的：快捷回复、剪切板堆栈、iCloud 备份、Excel 导入导出、主题、音效、双击修饰键或 Fn 热键、纵向列表，以及导出为图片、RTF 或 TXT。
 

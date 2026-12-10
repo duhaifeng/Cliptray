@@ -29,7 +29,11 @@ enum Cmd {
     /// 启动常驻守护进程：监控剪切板、注册全局热键
     Daemon,
     /// 直接打开历史面板，把选择以 JSON 打印到标准输出（守护进程内部使用）
-    Pick,
+    Pick {
+        /// 常驻模式：窗口先隐藏，按标准输入里的命令显示（守护进程内部使用）
+        #[arg(long)]
+        resident: bool,
+    },
     /// 唤出 / 关闭面板（Wayland 下请把桌面环境的快捷键绑定到它）
     Toggle,
     /// 唤出面板
@@ -109,8 +113,11 @@ fn run() -> Result<()> {
 
     match cli.command {
         Cmd::Daemon => daemon::run(cfg, paths, cli.config),
-        Cmd::Pick => {
+        Cmd::Pick { resident } => {
             let store = Store::open(&paths.data_dir)?;
+            if resident {
+                return picker::run_resident(cfg, store, &paths.data_dir, &config_path);
+            }
             if let Some(pick) = picker::run(cfg, store, &paths.data_dir, &config_path)? {
                 println!("{}", serde_json::to_string(&pick)?);
             }

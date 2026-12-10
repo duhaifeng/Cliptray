@@ -74,6 +74,68 @@ pub struct Pick {
     pub transform: Transform,
 }
 
+/// 守护进程发给常驻面板的命令，写在面板进程的 stdin 里，一行一条。
+///
+/// 每次显示带一个递增的会话号，面板的回复照原样带回来：守护进程据此认出过期的回复
+/// （例如刚选完又立刻按了热键），不会把上一次的结果当成这一次的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelCommand {
+    Show(u64),
+    Hide,
+}
+
+impl PanelCommand {
+    pub fn to_line(self) -> String {
+        match self {
+            PanelCommand::Show(n) => format!("show {n}"),
+            PanelCommand::Hide => "hide".to_owned(),
+        }
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line == "hide" {
+            return Some(PanelCommand::Hide);
+        }
+        line.strip_prefix("show ")?
+            .trim()
+            .parse()
+            .ok()
+            .map(PanelCommand::Show)
+    }
+}
+
+/// 常驻面板这一次显示结束时写在 stdout 里的一行：`<会话号>\t<Pick 的 JSON>`，取消时 JSON 为空。
+/// 不论怎么结束（选择、取消、守护进程要求隐藏）都恰好回一行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelReply {
+    pub session: u64,
+    pub pick: Option<Pick>,
+}
+
+impl PanelReply {
+    pub fn to_line(&self) -> String {
+        let json = self
+            .pick
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok())
+            .unwrap_or_default();
+        format!("{}\t{json}", self.session)
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        let (session, json) = line.trim_end_matches(['\r', '\n']).split_once('\t')?;
+        let session = session.parse().ok()?;
+        let json = json.trim();
+        let pick = if json.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(json).ok()?)
+        };
+        Some(PanelReply { session, pick })
+    }
+}
+
 pub type Request = (Command, Sender<String>);
 
 /// 绑定控制 socket。已有存活的守护进程时报错；遗留的死 socket 文件会被清理。
@@ -179,6 +241,36 @@ mod tests {
         // 面板与守护进程版本不一致时，缺省字段按不改写处理。
         let old: Pick = serde_json::from_str(r#"{"id":7,"action":"copy","plain":false}"#).unwrap();
         assert_eq!(old.transform, Transform::None);
+    }
+
+    #[test]
+    fn panel_protocol_roundtrips() {
+        for cmd in [PanelCommand::Show(42), PanelCommand::Hide] {
+            assert_eq!(PanelCommand::parse(&cmd.to_line()), Some(cmd));
+        }
+        assert_eq!(PanelCommand::parse("show\n"), None);
+        assert_eq!(PanelCommand::parse("show x"), None);
+        assert_eq!(PanelCommand::parse("nope"), None);
+
+        let picked = PanelReply {
+            session: 3,
+            pick: Some(Pick {
+                id: 9,
+                action: Action::Copy,
+                plain: false,
+                transform: Transform::None,
+            }),
+        };
+        assert_eq!(PanelReply::parse(&picked.to_line()), Some(picked));
+        let cancelled = PanelReply {
+            session: 4,
+            pick: None,
+        };
+        assert_eq!(cancelled.to_line(), "4\t");
+        assert_eq!(PanelReply::parse("4\t\n"), Some(cancelled));
+        // 不带制表符的行（别的库往 stdout 写了东西）和坏 JSON 都不能被当成取消。
+        assert_eq!(PanelReply::parse("hello"), None);
+        assert_eq!(PanelReply::parse("5\t{not json"), None);
     }
 
     #[test]

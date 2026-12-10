@@ -371,8 +371,36 @@ unsafe extern "C" {
 
 #[link(name = "objc")]
 unsafe extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
     fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
     fn objc_msgSend();
+}
+
+/// 让出前台：`[NSApp hide:]`，系统会把前台还给之前的应用。
+///
+/// 常驻面板只是把窗口藏起来，应用本身仍是前台，之后模拟的 ⌘V 会发给自己；
+/// 面板进程退出时系统会自动归还焦点，常驻之后要主动做这件事。
+/// 单独 `deactivate` 实测不会归还前台。必须在主线程调用。
+pub fn yield_focus() {
+    type Shared = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type Hide = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    unsafe {
+        let class = objc_getClass(c"NSApplication".as_ptr());
+        if class.is_null() {
+            return;
+        }
+        let shared: Shared = std::mem::transmute(objc_msgSend as *const ());
+        let app = shared(class, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() {
+            return;
+        }
+        let hide: Hide = std::mem::transmute(objc_msgSend as *const ());
+        hide(
+            app,
+            sel_registerName(c"hide:".as_ptr()),
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 /// `NSStatusWindowLevel`。iCopy 面板实测在这一层，高于 Dock（20），所以 Dock 不会盖住卡片。

@@ -79,6 +79,9 @@ pub struct Config {
     pub auto_hide: bool,
     /// 在菜单栏 / 状态栏显示图标。关掉之后仍可用热键唤出面板，再从面板里的设置按钮打开。
     pub show_status_item: bool,
+    /// 面板进程常驻：守护进程启动时就建好窗口并藏起来，热键只负责显示，弹出更快，
+    /// 代价是多一个常驻进程。macOS 默认开启；Linux 没有验证过隐藏窗口的行为，默认关闭，每次唤出都新起进程。
+    pub resident_panel: bool,
     /// 登录时启动守护进程。macOS 写 LaunchAgent，Linux 写 XDG autostart；下次登录生效。
     pub launch_at_startup: bool,
     pub page_size: usize,
@@ -115,6 +118,7 @@ impl Default for Config {
             confirm_delete: true,
             auto_hide: true,
             show_status_item: true,
+            resident_panel: cfg!(target_os = "macos"),
             launch_at_startup: false,
             page_size: 50,
             language: Language::Auto,
@@ -253,6 +257,21 @@ mod tests {
         let h = c.hotkey_spec().unwrap();
         assert!(h.mods.shift && h.mods.super_key);
         assert_eq!(h.key, "c");
+    }
+
+    #[test]
+    fn resident_panel_defaults_on_for_macos_only_and_can_be_overridden() {
+        assert_eq!(Config::default().resident_panel, cfg!(target_os = "macos"));
+        assert!(
+            Config::parse("resident_panel = true")
+                .unwrap()
+                .resident_panel
+        );
+        assert!(
+            !Config::parse("resident_panel = false")
+                .unwrap()
+                .resident_panel
+        );
     }
 
     #[test]

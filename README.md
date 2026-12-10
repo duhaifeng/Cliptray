@@ -12,7 +12,7 @@ The project mainly brings [iCopy](https://icopy.better365.cn) on macOS to Linux.
 
 ## Install
 
-**macOS (Apple Silicon).** Download `Cliptray_0.1.1_macos_arm64.zip` from the [latest release](https://github.com/duhaifeng/Cliptray/releases/latest), unzip it, and open `Cliptray.app`.
+**macOS (Apple Silicon).** Download `Cliptray_0.1.3_macos_arm64.zip` from the [latest release](https://github.com/duhaifeng/Cliptray/releases/latest), unzip it, and open `Cliptray.app`.
 
 If it will not open, macOS has quarantined the download. In the directory that contains the app, clear that flag and open it again:
 
@@ -102,6 +102,7 @@ confirm_delete = true
 auto_hide = true              # close the panel after an action
 show_status_item = true
 launch_at_startup = false     # next login. macOS writes a LaunchAgent; Linux writes an XDG autostart file
+resident_panel = true         # keep the panel process alive but hidden, so the hotkey opens it at once. Default: on for macOS, off for Linux
 ```
 
 History lives in `~/.local/share/cliptray/`: `data.sqlite`, `tempFiles/` for images, `icons/` for source-app icons, and `last_tag` for the last category.
@@ -129,7 +130,9 @@ cargo test
 
 `./restart.sh [--release]` stops a daemon built from this tree, rebuilds, and starts it again.
 
-The daemon owns the clipboard and the history database. The panel is a short-lived child process: on Linux, clipboard contents belong to the process that wrote them and disappear when that process exits, so the daemon writes the chosen item and pastes it. The panel only returns the selection.
+The daemon owns the clipboard and the history database. The panel is a separate child process: on Linux, clipboard contents belong to the process that wrote them and disappear when that process exits, so the daemon writes the chosen item and pastes it. The panel only returns the selection.
+
+Creating a window and a GL context costs 200 ms or more, so with `resident_panel = true` the panel process is started with the daemon and kept hidden. The hotkey sends it a `show` line on its stdin, and it answers with one line on stdout when you pick, cancel, or the daemon hides it. It costs about 80 MB of memory and no CPU while idle, and the panel is on screen about 30 ms after the hotkey. With `false`, a fresh process is started for every opening. Changing the config restarts the panel process, and the daemon starts it again if it dies.
 
 Not carried over from iCopy: quick replies, the clipboard stack, iCloud backup, Excel import and export, themes, sounds, double-modifier or Fn hotkeys, a vertical list, and export as an image, RTF, or TXT.
 

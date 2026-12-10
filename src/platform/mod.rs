@@ -307,6 +307,13 @@ pub unsafe fn raise_above_dock(ns_view: *mut std::ffi::c_void) {
     unsafe { macos::raise_above_dock(ns_view) }
 }
 
+/// 常驻面板藏起窗口后调用，让系统把前台还给之前的应用（见 `macos::yield_focus`）。
+/// 其他平台的窗口管理器在窗口消失时自己会处理焦点。必须在主线程调用。
+pub fn yield_focus() {
+    #[cfg(target_os = "macos")]
+    macos::yield_focus();
+}
+
 /// macOS 合成按键需要「辅助功能」授权；其他平台不需要，恒为真。
 pub fn accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]

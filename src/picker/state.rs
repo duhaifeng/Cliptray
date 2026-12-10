@@ -49,6 +49,13 @@ impl PickerState {
         }
     }
 
+    /// 常驻面板再次显示时：换成开面板时该有的分类、清掉搜索词，并重新读库（守护进程这期间可能记了新内容）。
+    pub fn reopen(&mut self, tag: Tag) -> Result<()> {
+        self.tag = tag;
+        self.search.clear();
+        self.reload()
+    }
+
     pub fn reload(&mut self) -> Result<()> {
         self.items = self.store.query(&self.query(0))?;
         self.has_more = self.items.len() >= self.cfg.page_size;
@@ -181,6 +188,27 @@ mod tests {
             ..Config::default()
         };
         (d, PickerState::new(store, cfg, Tag::All).unwrap())
+    }
+
+    #[test]
+    fn reopen_resets_view_and_sees_rows_written_by_another_connection() {
+        let (d, mut s) = state(5, 10);
+        s.set_search("item 2").unwrap();
+        s.select(0);
+        assert_eq!(s.items.len(), 1);
+
+        // 守护进程在面板隐藏期间记下了新内容：另一个连接写入同一个库。
+        let mut daemon = Store::open(d.path()).unwrap();
+        daemon
+            .insert(&Item::text("fresh".into(), None, None, now_secs() + 100.0))
+            .unwrap();
+
+        s.reopen(Tag::Text).unwrap();
+        assert_eq!(s.tag, Tag::Text);
+        assert_eq!(s.search(), "");
+        assert_eq!(s.selected, 0);
+        assert_eq!(s.items.len(), 6);
+        assert_eq!(s.items[0].text.as_deref(), Some("fresh"));
     }
 
     #[test]
