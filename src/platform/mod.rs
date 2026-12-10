@@ -109,8 +109,10 @@ pub fn prefer_x11_window(cmd: &mut std::process::Command) {
     }
 }
 
-/// 换热键的函数；注册成功的后端把它放在这里。
+/// 换热键的函数；注册成功的后端把它放在这里。只在 Linux 上使用，macOS 换快捷键要重启。
+#[cfg(target_os = "linux")]
 type Rebinder = Box<dyn Fn(&HotkeySpec) -> Result<()> + Send>;
+#[cfg(target_os = "linux")]
 static REBINDER: std::sync::Mutex<Option<Rebinder>> = std::sync::Mutex::new(None);
 /// 触发热键时要通知的通道，初次注册失败后再换热键时要用它重新注册。
 #[cfg(target_os = "linux")]

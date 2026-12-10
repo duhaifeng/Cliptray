@@ -117,6 +117,14 @@ struct SettingsApp {
     confirm: Option<Confirm>,
     error: Option<String>,
     focused_once: bool,
+    /// 从 iCopy 导入时填写的 data.sqlite 或目录。
+    import_path: String,
+    import_note: Option<ImportNote>,
+}
+
+enum ImportNote {
+    Ok(String),
+    Err(String),
 }
 
 impl SettingsApp {
@@ -133,7 +141,41 @@ impl SettingsApp {
             confirm: None,
             error: None,
             focused_once: false,
+            import_path: crate::icopy::default_documents_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            import_note: None,
         }
+    }
+
+    fn run_import(&mut self) {
+        let raw = self.import_path.trim();
+        let source = if raw.is_empty() {
+            crate::icopy::default_documents_dir()
+        } else {
+            Some(std::path::PathBuf::from(raw))
+        };
+        let Some(source) = source else {
+            self.import_note = Some(ImportNote::Err(
+                self.word(MenuWord::ImportNotFound).to_owned(),
+            ));
+            return;
+        };
+        let result = Store::open(&self.paths.data_dir)
+            .and_then(|mut store| crate::icopy::import(&mut store, &source));
+        self.import_note = Some(match result {
+            Ok(report) => {
+                let mut text =
+                    self.lang
+                        .import_summary(report.inserted, report.skipped, report.failed);
+                if !report.failures.is_empty() {
+                    text.push('\n');
+                    text.push_str(&report.failures.join("\n"));
+                }
+                ImportNote::Ok(text)
+            }
+            Err(e) => ImportNote::Err(format!("{e:#}")),
+        });
     }
 
     fn word(&self, word: MenuWord) -> &'static str {
@@ -540,6 +582,34 @@ fn general_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
             }
         });
     });
+
+    ui_kit::section_header(
+        ui,
+        Glyph::Clipboard,
+        Color32::from_rgb(0x3D, 0xB8, 0x7A),
+        app.word(MenuWord::ImportFromIcopy),
+    );
+    ui_kit::card(ui, |ui| {
+        ui_kit::weak(ui, app.word(MenuWord::ImportHelp));
+        let path_hint = app.word(MenuWord::ImportPathHint);
+        ui.add(
+            TextEdit::singleline(&mut app.import_path)
+                .hint_text(path_hint)
+                .desired_width(f32::INFINITY)
+                .margin(vec2(8.0, 6.0)),
+        );
+        if ui_kit::pill_button(ui, app.word(MenuWord::ImportAction), true).clicked() {
+            app.run_import();
+        }
+        if let Some(note) = &app.import_note {
+            let (text, color) = match note {
+                ImportNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
+                ImportNote::Err(text) => (text.as_str(), ui_kit::ERROR),
+            };
+            ui.label(RichText::new(text).color(color));
+        }
+    });
+
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 30.0),
         egui::Layout::right_to_left(egui::Align::Center),

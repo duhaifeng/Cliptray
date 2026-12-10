@@ -173,8 +173,30 @@ impl Lang {
             MenuWord::InputContent => ("输入剪切板内容", "Input Clipboard Content"),
             MenuWord::CopyContent => ("拷贝剪切板内容", "Copy Clipboard Content"),
             MenuWord::SelectOnly => ("只选中", "Select"),
+            MenuWord::ImportFromIcopy => ("从 iCopy 导入", "Import from iCopy"),
+            MenuWord::ImportHelp => (
+                "把 iCopy 的剪切板历史导入 Cliptray。相同内容会跳过；iCopy 里已收藏而这里没有的，会补上收藏。图片会复制过来，文件只记录路径。留空则使用本机 iCopy 的数据目录。图片较多时要等一会儿。",
+                "Import iCopy clipboard history into Cliptray. Identical items are skipped. Favorites in iCopy are kept. Images are copied; files keep their paths. Leave the path empty to use iCopy's folder on this Mac. A large image history takes a moment.",
+            ),
+            MenuWord::ImportPathHint => ("data.sqlite 或其目录", "data.sqlite or its folder"),
+            MenuWord::ImportAction => ("导入", "Import"),
+            MenuWord::ImportNotFound => (
+                "没有找到本机 iCopy 数据。请填写 data.sqlite 的路径，或它所在的目录。",
+                "iCopy data was not found. Enter the path to data.sqlite or its folder.",
+            ),
         };
         if self == Lang::Zh { zh } else { en }
+    }
+
+    pub fn import_summary(self, inserted: usize, skipped: usize, failed: usize) -> String {
+        match self {
+            Lang::Zh => {
+                format!("已导入 {inserted} 条，跳过 {skipped} 条相同内容，失败 {failed} 条")
+            }
+            Lang::En => {
+                format!("Imported {inserted}, skipped {skipped} duplicates, {failed} failed")
+            }
+        }
     }
 
     pub fn clear_tag(self, tag: Tag, keep_favorites: bool) -> String {
@@ -239,6 +261,11 @@ pub enum MenuWord {
     InputContent,
     CopyContent,
     SelectOnly,
+    ImportFromIcopy,
+    ImportHelp,
+    ImportPathHint,
+    ImportAction,
+    ImportNotFound,
 }
 
 /// 固定文案，取自 iCopy 本地化表里对应功能的叫法。

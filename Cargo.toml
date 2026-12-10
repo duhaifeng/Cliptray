@@ -12,8 +12,10 @@ chrono = "0.4.45"
 clap = { version = "4.6.9", features = ["derive"] }
 directories = "6.0.0"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "tiff"] }
 libc = "0.2.191"
+lzfse_rust = "0.2"
+plist = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

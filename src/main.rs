@@ -70,6 +70,11 @@ enum Cmd {
     },
     /// 检查运行环境（会话类型、热键、剪切板、字体……）
     Doctor,
+    /// 从 iCopy 的 data.sqlite 导入剪切板历史
+    ImportIcopy {
+        /// data.sqlite，或包含它的目录。省略时使用本机 iCopy 的 Documents
+        source: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -125,6 +130,7 @@ fn run() -> Result<()> {
         } => clear(&paths, &tag, keep_favorites, yes),
         Cmd::Config { action } => config_cmd(action, &config_path, &cfg),
         Cmd::Doctor => doctor(&cfg, &paths, &config_path),
+        Cmd::ImportIcopy { source } => import_icopy(&paths, source.as_deref()),
     }
 }
 
@@ -217,6 +223,24 @@ fn config_cmd(action: ConfigCmd, path: &std::path::Path, cfg: &Config) -> Result
             Config::write_default(path)?;
             println!("已写入默认配置: {}", path.display());
         }
+    }
+    Ok(())
+}
+
+fn import_icopy(paths: &Paths, source: Option<&std::path::Path>) -> Result<()> {
+    let source = match source {
+        Some(p) => p.to_owned(),
+        None => cliptray::icopy::default_documents_dir()
+            .context("没有找到本机 iCopy 数据。请传入 data.sqlite 或其目录的路径")?,
+    };
+    let mut store = Store::open(&paths.data_dir)?;
+    let report = cliptray::icopy::import(&mut store, &source)?;
+    println!(
+        "{}",
+        i18n::Lang::Zh.import_summary(report.inserted, report.skipped, report.failed)
+    );
+    for failure in &report.failures {
+        println!("  {failure}");
     }
     Ok(())
 }

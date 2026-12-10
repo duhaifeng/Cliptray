@@ -1,8 +1,8 @@
 //! 剪切板条目的领域模型。
 //!
 //! 类型分组仿照 iCopy 的查询形态：带 `text like` 的查询匹配 2 种类型（这里是纯文本与富文本），
-//! 带 `filepath like` 的匹配 3 种（文件 / 文件夹 / 多文件）。`pastetype` 的具体数值是本项目自定的，
-//! 没有从 iCopy 读到。
+//! 带 `filepath like` 的匹配 3 种（文件 / 文件夹 / 多文件）。`pastetype` 的具体数值是本项目自定的。
+//! iCopy 里 0/1/2 同样是文本、富文本、图片，但文件是 4、文件夹是 6，两个库不能直接互读。
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -10,6 +10,7 @@ pub mod config;
 pub mod daemon;
 pub mod hotkey;
 pub mod i18n;
+pub mod icopy;
 pub mod ipc;
 pub mod model;
 pub mod monitor;

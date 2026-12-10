@@ -1,7 +1,8 @@
 //! SQLite 历史库。
 //!
 //! 表名与列名沿用 iCopy `data.sqlite` 的 `t_data`，并增量添加 `digest` 列用于去重。
-//! `pastetype` 的数值与 `data` 列的序列化格式（这里是 JSON）是本项目自定的，**不能与 iCopy 的库互读**。
+//! `pastetype` 的数值与 `data` 列的序列化格式（这里是 JSON）是本项目自定的，**不能与 iCopy 的库直接互读**。
+//! iCopy 的 `data` 是 NSKeyedArchiver，文件类型号也不同；导入走 `icopy::import`。
 //! 图片以 PNG 文件保存在 `tempFiles/`，库里只记录文件名，目录布局仿照 iCopy。
 
 use std::fs;
@@ -121,6 +122,32 @@ impl Store {
             self.touch(id, item.created_at)?;
             return Ok(InsertOutcome::Bumped(id));
         }
+        self.write_new(item)?;
+        Ok(InsertOutcome::Inserted(self.conn.last_insert_rowid()))
+    }
+
+    /// 导入用：内容已存在时不改时间，避免把已有记录挪到更早的位置。
+    /// 若导入项是收藏而库里这条不是，则补上收藏。返回是否新插入。
+    pub fn insert_if_absent(&mut self, item: &Item) -> Result<bool> {
+        let existing: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "select id, favorite from t_data where digest = ? limit 1",
+                [&item.digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, favorite)) = existing {
+            if item.favorite && favorite == 0 {
+                self.set_favorite(id, true)?;
+            }
+            return Ok(false);
+        }
+        self.write_new(item)?;
+        Ok(true)
+    }
+
+    fn write_new(&self, item: &Item) -> Result<()> {
         let data = serde_json::to_vec(item)?;
         self.conn.execute(
             "insert into t_data (pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
@@ -136,7 +163,7 @@ impl Store {
                 item.digest,
             ],
         )?;
-        Ok(InsertOutcome::Inserted(self.conn.last_insert_rowid()))
+        Ok(())
     }
 
     pub fn touch(&self, id: i64, now: f64) -> Result<()> {
@@ -449,6 +476,23 @@ mod tests {
             s.query(&Query::default()).unwrap()[0].text.as_deref(),
             Some("same")
         );
+    }
+
+    #[test]
+    fn insert_if_absent_keeps_time_and_promotes_favorite() {
+        let (_d, mut s) = store();
+        let mut item = text("same", 5.0);
+        let id = s.insert(&item).unwrap().id();
+        item.created_at = 1.0;
+        item.favorite = true;
+        assert!(!s.insert_if_absent(&item).unwrap());
+        let got = s.get(id).unwrap().unwrap();
+        assert!((got.created_at - 5.0).abs() < 0.001);
+        assert!(got.favorite);
+        assert_eq!(s.count().unwrap(), 1);
+        item.favorite = false;
+        assert!(!s.insert_if_absent(&item).unwrap());
+        assert!(s.get(id).unwrap().unwrap().favorite);
     }
 
     #[test]
