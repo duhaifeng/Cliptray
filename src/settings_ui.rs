@@ -290,7 +290,8 @@ pub fn dropdown<T: Clone + PartialEq>(
     (value != *current).then_some(value)
 }
 
-/// 方形图标按钮。悬停时显示 `tip`。
+/// 方形图标按钮。悬停时显示 `tip`。仅 macOS 的 iCopy 导入区使用。
+#[cfg(target_os = "macos")]
 pub fn import_button(ui: &mut Ui, tip: &str, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
@@ -314,6 +315,7 @@ pub fn import_button(ui: &mut Ui, tip: &str, enabled: bool) -> Response {
 }
 
 /// 向下的箭头进入托盘，表示导入。
+#[cfg(target_os = "macos")]
 fn draw_import_icon(p: &Painter, g: Rect, color: Color32) {
     let w = g.width();
     let line = Stroke::new((w * 0.1).max(1.2), color);
