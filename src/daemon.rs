@@ -249,6 +249,7 @@ fn run_inner(
         match rx.recv_timeout(wait) {
             Ok(Event::Hotkey) => panel.toggle(),
             Ok(Event::Menu(action)) => match action {
+                MenuAction::About => platform::show_about(),
                 MenuAction::Toggle => panel.toggle(),
                 MenuAction::Settings => {
                     open_settings(&mut settings, &exe, config_override.as_deref())
@@ -692,6 +693,7 @@ fn tray_labels(cfg: &Config) -> TrayLabels {
     let have_cjk = cfg!(target_os = "macos") || crate::picker::find_cjk_font().is_some();
     let lang = Lang::resolve(cfg.language, platform::ui_language().as_deref(), have_cjk);
     TrayLabels {
+        about: lang.menu(MenuWord::About).to_owned(),
         setting: lang.menu(MenuWord::Setting).to_owned(),
         clipboard: lang.menu(MenuWord::Clipboard).to_owned(),
         quit: lang.menu(MenuWord::Quit).to_owned(),

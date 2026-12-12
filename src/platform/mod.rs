@@ -184,6 +184,7 @@ fn linux_hotkey(spec: &HotkeySpec, tx: Sender<()>) -> Result<()> {
 /// 菜单栏菜单点下去的动作。文案跟 iCopy 状态栏菜单的实测顺序，广告项和未复刻的功能不在这里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
+    About,
     Toggle,
     Settings,
     Quit,
@@ -191,6 +192,7 @@ pub enum MenuAction {
 
 #[derive(Clone, Debug)]
 pub struct TrayLabels {
+    pub about: String,
     pub setting: String,
     pub clipboard: String,
     pub quit: String,
@@ -465,6 +467,22 @@ fn run_dialog(program: &str, args: &[String]) -> DialogRun {
             }
         }
         Ok(_) => DialogRun::Cancelled,
+    }
+}
+
+/// 菜单栏「关于」。macOS 在主线程直接开系统关于面板，不会走到这里。
+/// Linux 没有统一的关于窗口，用桌面通知报出版本。
+pub fn show_about() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "-a",
+                "Cliptray",
+                "Cliptray",
+                concat!("Cliptray ", env!("CARGO_PKG_VERSION")),
+            ])
+            .status();
     }
 }
 

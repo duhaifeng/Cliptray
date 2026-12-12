@@ -105,6 +105,7 @@ impl Lang {
     /// 菜单栏菜单和设置窗口的文案，取自 iCopy 英文界面实测和简体中文本地化。
     pub fn menu(self, word: MenuWord) -> &'static str {
         let (zh, en) = match word {
+            MenuWord::About => ("关于 Cliptray", "About Cliptray"),
             MenuWord::Setting => ("设置", "Setting"),
             MenuWord::Clipboard => ("剪切板", "Clipboard"),
             MenuWord::Quit => ("退出", "Quit"),
@@ -250,6 +251,7 @@ impl Lang {
 /// 菜单栏和设置窗口用到的 iCopy 文案。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuWord {
+    About,
     Setting,
     Clipboard,
     Quit,
@@ -447,6 +449,8 @@ mod tests {
 
     #[test]
     fn menu_uses_icopy_status_item_wording() {
+        assert_eq!(Lang::Zh.menu(MenuWord::About), "关于 Cliptray");
+        assert_eq!(Lang::En.menu(MenuWord::About), "About Cliptray");
         assert_eq!(Lang::En.menu(MenuWord::Setting), "Setting");
         assert_eq!(Lang::Zh.menu(MenuWord::Clipboard), "剪切板");
         assert_eq!(Lang::En.menu(MenuWord::Quit), "Quit");

@@ -100,6 +100,8 @@ impl ksni::Tray for BoardTray {
             .into()
         };
         vec![
+            item(self.labels.about.clone(), MenuAction::About),
+            ksni::MenuItem::Separator,
             item(self.labels.setting.clone(), MenuAction::Settings),
             item(self.labels.clipboard.clone(), MenuAction::Toggle),
             ksni::MenuItem::Separator,

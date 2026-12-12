@@ -650,6 +650,88 @@ pub fn pick_save(suggested: &Path, message: &str) -> Option<super::PickedPath> {
     }
 }
 
+/// 弹出系统“关于”面板。必须在主线程调用。
+///
+/// 名字和版本写死成 Cliptray 与包版本，避免面板用上进程名 `cliptray`。
+/// Accessory 进程不先激活的话，面板会落到别的窗口后面。
+pub fn order_front_about() {
+    let (width, height, rgba) = crate::statusicon::app_icon_rgba();
+    set_application_icon(width, height, &rgba);
+    unsafe { show_about_panel() };
+}
+
+unsafe fn show_about_panel() {
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSAboutPanelOptionApplicationName: *const c_void;
+        static NSAboutPanelOptionVersion: *const c_void;
+    }
+    type ClassMsg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type WithStr =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const std::ffi::c_char) -> *mut c_void;
+    type Dict = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const *const c_void,
+        *const *const c_void,
+        u64,
+    ) -> *mut c_void;
+    type Show = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    type Activate = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+    unsafe {
+        let nsstring = objc_getClass(c"NSString".as_ptr());
+        let dict_cls = objc_getClass(c"NSDictionary".as_ptr());
+        let app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if nsstring.is_null() || dict_cls.is_null() || app_cls.is_null() {
+            return;
+        }
+        let class_msg: ClassMsg = std::mem::transmute(objc_msgSend as *const ());
+        let with_str: WithStr = std::mem::transmute(objc_msgSend as *const ());
+        let make_dict: Dict = std::mem::transmute(objc_msgSend as *const ());
+        let show: Show = std::mem::transmute(objc_msgSend as *const ());
+        let activate: Activate = std::mem::transmute(objc_msgSend as *const ());
+        let mk = |text: &str| {
+            let c = std::ffi::CString::new(text).unwrap_or_default();
+            with_str(
+                nsstring,
+                sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                c.as_ptr(),
+            )
+        };
+        let name = mk("Cliptray");
+        let version = mk(env!("CARGO_PKG_VERSION"));
+        if name.is_null() || version.is_null() {
+            return;
+        }
+        let keys = [
+            NSAboutPanelOptionApplicationName,
+            NSAboutPanelOptionVersion,
+        ];
+        let objects = [name as *const c_void, version as *const c_void];
+        let options = make_dict(
+            dict_cls,
+            sel_registerName(c"dictionaryWithObjects:forKeys:count:".as_ptr()),
+            objects.as_ptr(),
+            keys.as_ptr(),
+            2,
+        );
+        let app = class_msg(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() || options.is_null() {
+            return;
+        }
+        activate(
+            app,
+            sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+            1,
+        );
+        show(
+            app,
+            sel_registerName(c"orderFrontStandardAboutPanelWithOptions:".as_ptr()),
+            options,
+        );
+    }
+}
+
 /// 把剪贴板图标设成这个进程的 Dock 图标。必须在主线程、`NSApp` 已经创建之后调用。
 pub fn set_application_icon(width: u32, height: u32, rgba: &[u8]) {
     use image::ImageEncoder;

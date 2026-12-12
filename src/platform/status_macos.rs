@@ -16,6 +16,7 @@ pub struct Session {
 }
 
 struct MenuIds {
+    about: MenuId,
     setting: MenuId,
     clipboard: MenuId,
     quit: MenuId,
@@ -30,6 +31,7 @@ impl Session {
             labels: status.labels,
             icon: None,
             ids: MenuIds {
+                about: MenuId::new("about"),
                 setting: MenuId::new("setting"),
                 clipboard: MenuId::new("clipboard"),
                 quit: MenuId::new("quit"),
@@ -63,7 +65,11 @@ impl Session {
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let action = if event.id == self.ids.setting {
+            let action = if event.id == self.ids.about {
+                // 关于面板必须在主线程弹。这里就是主线程，不必再交给守护进程。
+                super::macos::order_front_about();
+                None
+            } else if event.id == self.ids.setting {
                 Some(MenuAction::Settings)
             } else if event.id == self.ids.clipboard {
                 Some(MenuAction::Toggle)
@@ -94,14 +100,19 @@ fn build(labels: &TrayLabels) -> Result<(TrayIcon, MenuIds), String> {
     let (w, h, rgba) = crate::statusicon::clipboard_template_rgba();
     let icon = Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
     let menu = Menu::new();
+    let about = MenuItem::with_id("about", labels.about.clone(), true, None);
     let setting = MenuItem::with_id("setting", labels.setting.clone(), true, None);
     let clipboard = MenuItem::with_id("clipboard", labels.clipboard.clone(), true, None);
     let quit = MenuItem::with_id("quit", labels.quit.clone(), true, None);
     let ids = MenuIds {
+        about: about.id().clone(),
         setting: setting.id().clone(),
         clipboard: clipboard.id().clone(),
         quit: quit.id().clone(),
     };
+    menu.append(&about).map_err(|e| e.to_string())?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
     menu.append(&setting).map_err(|e| e.to_string())?;
     menu.append(&clipboard).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
