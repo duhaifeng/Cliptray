@@ -1110,6 +1110,34 @@ pub fn accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+const BUNDLE_ID: &str = "com.cliptray.app";
+
+/// 可执行文件在 `Something.app/Contents/MacOS/` 里。
+fn running_from_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|exe| {
+        let mut parts = exe.ancestors().skip(1);
+        parts.next().is_some_and(|p| p.ends_with("Contents/MacOS"))
+            && parts
+                .nth(1)
+                .is_some_and(|p| p.extension().is_some_and(|e| e == "app"))
+    })
+}
+
+/// 升级后「辅助功能」里留着旧版本的条目：开关是开的，系统却不认新的二进制。
+/// 只拨开关没用，得删掉重加。这里替用户删掉，之后由授权框重新建一条。
+///
+/// 只在从 `.app` 启动时做，终端里跑的二进制不是这个 bundle id，不会碰别人的授权。
+/// 返回是否真的清掉了条目。
+pub fn clear_stale_accessibility_entry() -> bool {
+    if !running_from_app_bundle() {
+        return false;
+    }
+    Command::new("tccutil")
+        .args(["reset", "Accessibility", BUNDLE_ID])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// 没有授权时弹出系统的「辅助功能」授权框（带「打开系统设置」按钮）。返回当前是否已授权。
 pub fn request_accessibility() -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -1381,6 +1409,12 @@ mod tests {
     fn front_process_has_a_pid() {
         let front = front_process().expect("NSWorkspace 应能返回前台应用");
         assert!(front.pid > 0);
+    }
+
+    #[test]
+    fn test_binary_is_not_treated_as_an_app_bundle() {
+        // 测试二进制在 target/ 下；这里若判成 .app，测试就会去动真实的授权。
+        assert!(!running_from_app_bundle());
     }
 
     #[test]

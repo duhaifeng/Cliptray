@@ -237,8 +237,11 @@ fn run_inner(
     );
     // 点击历史后自动粘贴要靠「辅助功能」授权；没有的话在启动时就提醒，别等到第一次粘贴失败。
     if !platform::accessibility_trusted() {
-        eprintln!("还没有「辅助功能」授权，自动粘贴不会生效；正在请求授权");
-        platform::request_accessibility();
+        if platform::repair_accessibility() {
+            eprintln!("「辅助功能」授权无效（可能是升级留下的旧条目），已清除并重新请求授权");
+        } else {
+            eprintln!("还没有「辅助功能」授权，自动粘贴不会生效；正在请求授权");
+        }
     }
 
     let exe = std::env::current_exe().context("无法确定自身路径")?;

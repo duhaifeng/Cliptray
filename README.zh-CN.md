@@ -12,7 +12,7 @@ Cliptray 记住你复制过的内容，并在屏幕底部铺成一排卡片。�
 
 ## 安装
 
-**macOS（Apple Silicon）。** 从 [v0.1.6 Release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.6) 下载 `Cliptray_0.1.6_macos_arm64.zip`，解压后打开 `Cliptray.app`。
+**macOS（Apple Silicon）。** 从 [v0.1.7 Release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.7) 下载 `Cliptray_0.1.7_macos_arm64.zip`，解压后打开 `Cliptray.app`。
 
 如果打不开，是系统给下载文件加了隔离标记。在 `Cliptray.app` 所在目录执行下面的命令，然后再打开：
 

@@ -530,6 +530,21 @@ pub fn raise_process(pid: u32) {
     }
 }
 
+/// 启动时没有授权：先清掉升级留下的旧条目，再弹出系统授权框。返回是否清掉了旧条目。
+/// 其他平台什么都不做。
+pub fn repair_accessibility() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let cleared = macos::clear_stale_accessibility_entry();
+        macos::request_accessibility();
+        cleared
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 没有授权就弹出系统的授权框。只在 macOS 上有意义，其他平台恒为真。
 pub fn request_accessibility() -> bool {
     #[cfg(target_os = "macos")]
