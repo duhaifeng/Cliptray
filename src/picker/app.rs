@@ -168,6 +168,11 @@ impl PickerApp {
         if let Some(r) = self.resident.as_mut() {
             // 不论怎么结束都恰好回一行，守护进程靠它知道这一次显示结束了。
             if std::mem::replace(&mut r.shown, false) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+                // 先让出前台再回复。回复一写出，守护进程就开始计时并模拟 ⌘V；
+                // 写在前面的话，按键经常在窗口还是前台时发出去。
+                crate::platform::yield_focus();
                 use std::io::Write;
                 let line = PanelReply {
                     session: r.session,
@@ -177,10 +182,6 @@ impl PickerApp {
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{line}");
                 let _ = out.flush();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
-                // 窗口藏起来后应用仍是前台；让出前台，守护进程随后模拟的 ⌘V 才会发给原来的应用。
-                crate::platform::yield_focus();
             }
             return;
         }

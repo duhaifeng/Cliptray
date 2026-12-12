@@ -46,14 +46,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 0755 "$bin" "$app/Contents/MacOS/cliptray"
 strip -x "$app/Contents/MacOS/cliptray" 2>/dev/null || true
 
-# 双击 .app 时没有命令行参数，用一个启动脚本转成 `cliptray daemon`。
-# 直接执行 Contents/MacOS/cliptray 仍然可以当命令行工具用。
-cat > "$app/Contents/MacOS/cliptray-launcher" <<'EOF'
-#!/bin/sh
-dir=$(dirname "$0")
-exec "$dir/cliptray" daemon
-EOF
-chmod 0755 "$app/Contents/MacOS/cliptray-launcher"
+# 双击时没有子命令，由 cliptray 自己进入 daemon。
+# 不能再用 shell 脚本当 CFBundleExecutable：macOS 26 起菜单栏图标由 MenuBarAgent 托管，
+# 脚本 exec 之后进程代号变了，场景激活会报 mismatched pid version，图标不出现。
 
 # 先栅格化最大尺寸，再缩小，避免每个尺寸都重新渲染。
 icon_tmp=$(mktemp -d)
@@ -98,7 +93,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleDisplayName</key>
   <string>Cliptray</string>
   <key>CFBundleExecutable</key>
-  <string>cliptray-launcher</string>
+  <string>cliptray</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>

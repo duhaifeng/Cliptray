@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
@@ -106,7 +107,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(launch_args());
     let probe = Config::default();
     let config_path = Paths::resolve(&probe, cli.config.as_deref())?.config_file;
     let cfg = Config::load(&config_path)?;
@@ -141,6 +142,39 @@ fn run() -> Result<()> {
         #[cfg(target_os = "macos")]
         Cmd::ImportIcopy { source } => import_icopy(&paths, source.as_deref()),
     }
+}
+
+/// 双击 `.app` 时没有子命令。macOS 26 起菜单栏图标是系统场景，启动进程必须就是包内的
+/// Mach-O；不能再用 shell 脚本 `exec` 进来，否则菜单栏进程认不出这个进程，图标不会出现。
+fn launch_args() -> Vec<OsString> {
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    if args.len() >= 2 && args[1].to_string_lossy().starts_with("-psn_") {
+        args.remove(1);
+    }
+    if args.len() == 1
+        && std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| exe_is_bundled_app(&exe))
+    {
+        args.push("daemon".into());
+    }
+    args
+}
+
+/// 可执行文件在 `Something.app/Contents/MacOS/` 里。
+fn exe_is_bundled_app(exe: &Path) -> bool {
+    let Some(macos) = exe.parent() else {
+        return false;
+    };
+    let Some(contents) = macos.parent() else {
+        return false;
+    };
+    let Some(bundle) = contents.parent() else {
+        return false;
+    };
+    macos.file_name().is_some_and(|name| name == "MacOS")
+        && contents.file_name().is_some_and(|name| name == "Contents")
+        && bundle.extension().is_some_and(|name| name == "app")
 }
 
 fn send(paths: &Paths, cmd: Command) -> Result<()> {
@@ -342,4 +376,20 @@ fn doctor(cfg: &Config, paths: &Paths, config_path: &std::path::Path) -> Result<
 
 fn picker_font() -> Option<String> {
     picker::find_cjk_font().map(|f| f.path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_bundle_executable_lives_under_contents_macos() {
+        assert!(exe_is_bundled_app(Path::new(
+            "/Applications/Cliptray.app/Contents/MacOS/cliptray"
+        )));
+        assert!(!exe_is_bundled_app(Path::new("/usr/local/bin/cliptray")));
+        assert!(!exe_is_bundled_app(Path::new(
+            "/Applications/Cliptray.app/Contents/cliptray"
+        )));
+    }
 }

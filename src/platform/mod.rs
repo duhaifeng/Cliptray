@@ -314,6 +314,12 @@ pub fn yield_focus() {
     macos::yield_focus();
 }
 
+/// 在面板抢到焦点之前调用，记下当前前台应用，供 macOS 模拟粘贴时把按键送回去。
+pub fn note_paste_target() {
+    #[cfg(target_os = "macos")]
+    macos::note_paste_target();
+}
+
 /// 用户在系统文件面板里选中的路径。macOS 上会保住安全作用域，直到这个值被丢掉。
 pub struct PickedPath {
     pub path: std::path::PathBuf,

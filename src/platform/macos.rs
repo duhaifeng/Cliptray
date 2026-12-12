@@ -10,7 +10,9 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -343,13 +345,19 @@ const EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 const EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const EVENT_FLAG_OPTION: u64 = 0x0008_0000;
 const EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
-/// `kCGSessionEventTap`
-const SESSION_EVENT_TAP: u32 = 1;
+/// `kCGHIDEventTap`：从硬件这一层注入，前台应用会把它当成真实键盘。
+const HID_EVENT_TAP: u32 = 0;
+/// `kCGEventSourceStateHIDSystemState`
+const HID_SYSTEM_STATE: i32 = 1;
+/// 唤出面板之前的前台进程。0 表示还没记过。
+static PASTE_TARGET: AtomicI32 = AtomicI32::new(0);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
         keycode: u16,
@@ -751,10 +759,11 @@ pub fn raise_process(pid: u32) {
     }
 }
 
-/// 让出前台：`[NSApp hide:]`，系统会把前台还给之前的应用。
+/// 让出前台：先把当前窗口移出屏幕，再 `[NSApp hide:]`，系统会把前台还给之前的应用。
 ///
 /// 常驻面板只是把窗口藏起来，应用本身仍是前台，之后模拟的 ⌘V 会发给自己；
 /// 面板进程退出时系统会自动归还焦点，常驻之后要主动做这件事。
+/// 视口命令要等这一帧结束才生效，所以这里立刻 `orderOut:`，不等 eframe。
 /// 单独 `deactivate` 实测不会归还前台。必须在主线程调用。
 pub fn yield_focus() {
     type Shared = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
@@ -769,12 +778,136 @@ pub fn yield_focus() {
         if app.is_null() {
             return;
         }
-        let hide: Hide = std::mem::transmute(objc_msgSend as *const ());
-        hide(
+        let order_out: Hide = std::mem::transmute(objc_msgSend as *const ());
+        for sel in [c"keyWindow".as_ptr(), c"mainWindow".as_ptr()] {
+            let window = shared(app, sel_registerName(sel));
+            if !window.is_null() {
+                order_out(window, sel_registerName(c"orderOut:".as_ptr()), std::ptr::null_mut());
+            }
+        }
+        order_out(
             app,
             sel_registerName(c"hide:".as_ptr()),
             std::ptr::null_mut(),
         );
+    }
+}
+
+/// 唤出面板之前调用：记下当时的前台应用，粘贴时如果焦点还没回来就把它重新激活。
+/// 前台已经是 Cliptray 时保留上一次的记录。
+pub fn note_paste_target() {
+    let Some(front) = front_process() else {
+        return;
+    };
+    if !front.ours && front.pid > 0 {
+        PASTE_TARGET.store(front.pid, Ordering::Relaxed);
+    }
+}
+
+struct FrontProcess {
+    pid: i32,
+    ours: bool,
+}
+
+/// 安装包的 bundle id，以及直接跑二进制时的可执行文件名。
+pub(crate) fn is_our_process(bundle_id: Option<&str>, exe_name: Option<&str>) -> bool {
+    bundle_id == Some("com.cliptray.app")
+        || matches!(exe_name, Some("cliptray" | "cliptray-launcher"))
+}
+
+fn front_process() -> Option<FrontProcess> {
+    use std::ffi::c_char;
+    type Msg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type PidOf = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+    type Utf8 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+    unsafe {
+        let class = objc_getClass(c"NSWorkspace".as_ptr());
+        if class.is_null() {
+            return None;
+        }
+        let msg: Msg = std::mem::transmute(objc_msgSend as *const ());
+        let workspace = msg(class, sel_registerName(c"sharedWorkspace".as_ptr()));
+        if workspace.is_null() {
+            return None;
+        }
+        let app = msg(workspace, sel_registerName(c"frontmostApplication".as_ptr()));
+        if app.is_null() {
+            return None;
+        }
+        let pid_of: PidOf = std::mem::transmute(objc_msgSend as *const ());
+        let pid = pid_of(app, sel_registerName(c"processIdentifier".as_ptr()));
+        if pid <= 0 {
+            return None;
+        }
+        let utf8: Utf8 = std::mem::transmute(objc_msgSend as *const ());
+        let bundle = objc_string(msg(app, sel_registerName(c"bundleIdentifier".as_ptr())), utf8);
+        let url = msg(app, sel_registerName(c"executableURL".as_ptr()));
+        let path = if url.is_null() {
+            None
+        } else {
+            objc_string(msg(url, sel_registerName(c"path".as_ptr())), utf8)
+        };
+        let exe_name = path.as_deref().and_then(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        });
+        Some(FrontProcess {
+            pid,
+            ours: is_our_process(bundle.as_deref(), exe_name.as_deref()),
+        })
+    }
+}
+
+fn objc_string(
+    object: *mut c_void,
+    utf8: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const std::ffi::c_char,
+) -> Option<String> {
+    if object.is_null() {
+        return None;
+    }
+    let bytes = unsafe { utf8(object, sel_registerName(c"UTF8String".as_ptr())) };
+    if bytes.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(bytes) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// 等到前台不再是 Cliptray。面板的 `hide:` 是异步的，固定等 150ms 经常赶在切换完成之前。
+fn wait_until_another_app_is_front() {
+    const BUDGET: Duration = Duration::from_millis(500);
+    const SETTLE: Duration = Duration::from_millis(30);
+    let saved = PASTE_TARGET.load(Ordering::Relaxed);
+    let start = Instant::now();
+    let mut raised = false;
+    loop {
+        match front_process() {
+            Some(front) if !front.ours => {
+                std::thread::sleep(SETTLE);
+                match front_process() {
+                    Some(again) if again.ours => {}
+                    _ => return,
+                }
+            }
+            _ => {}
+        }
+        let elapsed = start.elapsed();
+        if saved > 0 && !raised && elapsed >= Duration::from_millis(80) {
+            raise_process(saved as u32);
+            raised = true;
+        }
+        if elapsed >= BUDGET {
+            if front_process().is_some_and(|front| front.ours) {
+                eprintln!("模拟粘贴时 Cliptray 仍在前台，按键可能没送到原来的应用");
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -869,12 +1002,34 @@ pub fn send_key(spec: &HotkeySpec) -> Result<()> {
     let keycode = carbon_keycode(&spec.key)
         .ok_or_else(|| anyhow!("macOS 没有对应的键位: {}", spec.key))? as u16;
     let flags = event_flags(spec.mods);
-    for down in [true, false] {
-        let event = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), keycode, down) };
+    // 点击历史后面板进程还要过一会儿才把前台还回去；这时发出去的 ⌘V 会打在自己身上，或紧跟点击被系统吞掉。
+    wait_until_another_app_is_front();
+    post_key_combo(keycode, flags)
+}
+
+fn post_key_combo(keycode: u16, flags: u64) -> Result<()> {
+    let source = unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) };
+    if !source.is_null() {
+        // 和这次点击共用 HID 事件源时，系统会在点击后约 0.25 秒内丢掉注入的按键。
+        unsafe { CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0) };
+    }
+    let posted = post_down_up(source, keycode, flags);
+    if !source.is_null() {
+        unsafe { CFRelease(source) };
+    }
+    posted
+}
+
+fn post_down_up(source: *mut c_void, keycode: u16, flags: u64) -> Result<()> {
+    for (i, down) in [true, false].into_iter().enumerate() {
+        if i == 1 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let event = unsafe { CGEventCreateKeyboardEvent(source, keycode, down) };
         anyhow::ensure!(!event.is_null(), "CGEventCreateKeyboardEvent 失败");
         unsafe {
             CGEventSetFlags(event, flags);
-            CGEventPost(SESSION_EVENT_TAP, event);
+            CGEventPost(HID_EVENT_TAP, event);
             CFRelease(event);
         }
     }
@@ -991,6 +1146,25 @@ mod tests {
         let listed = String::from_utf8_lossy(&out.stdout);
         let first = listed.split('"').nth(1).expect("AppleLanguages 至少有一项");
         assert_eq!(preferred_language().as_deref(), Some(first));
+    }
+
+    #[test]
+    fn cliptray_itself_is_not_a_paste_target() {
+        assert!(is_our_process(Some("com.cliptray.app"), None));
+        assert!(is_our_process(None, Some("cliptray")));
+        assert!(is_our_process(None, Some("cliptray-launcher")));
+        assert!(!is_our_process(
+            Some("com.google.Chrome"),
+            Some("Google Chrome")
+        ));
+        assert!(!is_our_process(None, Some("Terminal")));
+        assert!(!is_our_process(None, None));
+    }
+
+    #[test]
+    fn front_process_has_a_pid() {
+        let front = front_process().expect("NSWorkspace 应能返回前台应用");
+        assert!(front.pid > 0);
     }
 
     #[test]

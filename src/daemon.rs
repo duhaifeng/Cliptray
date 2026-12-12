@@ -437,6 +437,7 @@ impl Panel {
     fn show(&mut self) {
         if !self.resident {
             if self.proc.is_none() {
+                platform::note_paste_target();
                 self.spawn();
             }
             return;
@@ -444,6 +445,8 @@ impl Panel {
         if self.sessions.shown {
             return;
         }
+        // 面板接下来会变成前台。先记下现在的应用，粘贴时才能确认 ⌘V 送给它。
+        platform::note_paste_target();
         // 常驻进程可能已经没了（被杀、崩溃）：丢掉重起，最多试两次。
         for _ in 0..2 {
             if self.proc.is_none() && !self.spawn() {
