@@ -1,0 +1,39 @@
+src/i18n.rs
+  s_52df995473c5c6::t_14806edf3adc66 452-453
+  s_52df995473c5c6::t_144026c86b40a5 254
+  s_52df995473c5c6::t_e490f2a2f4ace6 108
+src/platform/status_linux.rs
+  s_52df995473c5c6::t_159ba556bc110e 103-104
+src/platform/mod.rs
+  s_52df995473c5c6::t_714b453b619d2e 473-488
+  s_52df995473c5c6::t_0c60c64f66ea8b 195
+  s_52df995473c5c6::t_5c04f98471da86 187
+src/platform/status_macos.rs
+  s_52df995473c5c6::t_713bc5a7838c45 34
+  s_52df995473c5c6::t_fce3ef93a63870 19
+  s_52df995473c5c6::t_3e6517fc320084 103,108,113-115
+  s_52df995473c5c6::t_e22b008dc7b6af 70
+  s_52df995473c5c6::t_6c718c8feb1801 68-69,71-72
+src/daemon.rs
+  s_52df995473c5c6::t_0c33e1d7db4a01 696
+  s_52df995473c5c6::t_99c1e0f44b55cb 252
+src/platform/macos.rs
+  s_52df995473c5c6::t_7682ecd0abed0b 670-671
+  s_52df995473c5c6::t_20f00cdd3c06e3 653-669,672-734
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d5f7244ccd54c059ee1626bb012bfbc169c7b248",
+  "prompts": {},
+  "sessions": {
+    "s_52df995473c5c6": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "330109d6-f074-4d84-928e-44a15c467a69",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
