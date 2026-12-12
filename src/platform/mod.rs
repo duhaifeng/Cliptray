@@ -322,6 +322,26 @@ pub fn note_paste_target() {
     macos::note_paste_target();
 }
 
+/// 面板进程没有自己的记录时，用守护进程传来的进程号。
+pub fn set_paste_target(pid: i32) {
+    #[cfg(target_os = "macos")]
+    macos::set_paste_target(pid);
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+}
+
+/// 打开面板之前记下的前台进程。没有记录时是 0。
+pub fn paste_target() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        macos::paste_target()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 /// 用户在系统文件面板里选中的路径。macOS 上会保住安全作用域，直到这个值被丢掉。
 pub struct PickedPath {
     pub path: std::path::PathBuf,
@@ -507,6 +527,18 @@ pub fn raise_process(pid: u32) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = pid;
+    }
+}
+
+/// 没有授权就弹出系统的授权框。只在 macOS 上有意义，其他平台恒为真。
+pub fn request_accessibility() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_accessibility()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
     }
 }
 

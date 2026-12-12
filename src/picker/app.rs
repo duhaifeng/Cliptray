@@ -197,7 +197,14 @@ impl PickerApp {
             .and_then(|r| r.commands.try_recv().ok())
         {
             match cmd {
-                PanelCommand::Show(session) => self.begin_session(ctx, session),
+                PanelCommand::Show {
+                    session,
+                    target_pid,
+                } => {
+                    // 守护进程在面板抢焦点之前记下的进程。点下去之后前台往往已经是自己。
+                    crate::platform::set_paste_target(target_pid);
+                    self.begin_session(ctx, session);
+                }
                 PanelCommand::Hide => self.finish(ctx, None),
             }
         }
@@ -208,6 +215,8 @@ impl PickerApp {
         let Some(r) = self.resident.as_mut() else {
             return;
         };
+        // 这一帧的 Focus 还没生效。前台若仍是原来的应用，就用它覆盖守护进程传来的进程号。
+        crate::platform::note_paste_target();
         r.session = session;
         r.shown = true;
         self.done = false;
@@ -1644,7 +1653,11 @@ mod tests {
         });
         h.app.done = true;
 
-        tx.send(PanelCommand::Show(7)).unwrap();
+        tx.send(PanelCommand::Show {
+            session: 7,
+            target_pid: 0,
+        })
+        .unwrap();
         h.app.poll_commands(&h.ctx);
 
         let r = h.app.resident.as_ref().unwrap();

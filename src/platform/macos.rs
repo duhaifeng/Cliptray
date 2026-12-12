@@ -345,10 +345,16 @@ const EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 const EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const EVENT_FLAG_OPTION: u64 = 0x0008_0000;
 const EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
-/// `kCGHIDEventTap`：从硬件这一层注入，前台应用会把它当成真实键盘。
-const HID_EVENT_TAP: u32 = 0;
+/// `kCGSessionEventTap`。没有记下目标进程时才广播到这里。
+const SESSION_EVENT_TAP: u32 = 1;
 /// `kCGEventSourceStateHIDSystemState`
 const HID_SYSTEM_STATE: i32 = 1;
+/// `CLOCK_UPTIME_RAW`，和 `CGEventSetTimestamp` 用的时钟一致。
+const CLOCK_UPTIME_RAW: i32 = 8;
+const VK_COMMAND: u16 = 0x37;
+const VK_SHIFT: u16 = 0x38;
+const VK_OPTION: u16 = 0x3A;
+const VK_CONTROL: u16 = 0x3B;
 /// 唤出面板之前的前台进程。0 表示还没记过。
 static PASTE_TARGET: AtomicI32 = AtomicI32::new(0);
 
@@ -364,7 +370,13 @@ unsafe extern "C" {
         key_down: bool,
     ) -> *mut c_void;
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventSetTimestamp(event: *mut c_void, timestamp: u64);
     fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CGEventPostToPid(pid: i32, event: *mut c_void);
+}
+
+unsafe extern "C" {
+    fn clock_gettime_nsec_np(clock_id: i32) -> u64;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -809,34 +821,62 @@ pub fn end_security_scope(url: *mut c_void) {
 
 /// 把另一个进程的窗口带到前面。`NSRunningApplication` 可以从任意线程调用。
 ///
-/// `activateIgnoringOtherApps` 在 macOS 14 之后被标成弃用，但 Accessory 进程单靠
-/// `activateAllWindows` 抬不到别的应用前面，两个标志一起用。
+/// macOS 14 起由当前应用把激活权交出去再 `activateFromApplication:`。
+/// 旧的 `activateWithOptions:` 在菜单栏应用里经常被系统拒绝，作为退路保留。
 pub fn raise_process(pid: u32) {
+    activate_pid(pid as i32);
+}
+
+fn running_application(pid: i32) -> *mut c_void {
     type WithPid = unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void;
+    unsafe {
+        let class = objc_getClass(c"NSRunningApplication".as_ptr());
+        if class.is_null() || pid <= 0 {
+            return std::ptr::null_mut();
+        }
+        let with_pid: WithPid = std::mem::transmute(objc_msgSend as *const ());
+        with_pid(
+            class,
+            sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()),
+            pid,
+        )
+    }
+}
+
+fn activate_pid(pid: i32) {
+    type Msg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type NoArg = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type FromApp = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, usize) -> u8;
     type WithOpts = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> u8;
     unsafe {
         let class = objc_getClass(c"NSRunningApplication".as_ptr());
-        if class.is_null() {
-            return;
-        }
-        let with_pid: WithPid = std::mem::transmute(objc_msgSend as *const ());
-        let app = with_pid(
-            class,
-            sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()),
-            pid as i32,
-        );
-        if app.is_null() {
+        let app = running_application(pid);
+        if class.is_null() || app.is_null() {
             return;
         }
         let no_arg: NoArg = std::mem::transmute(objc_msgSend as *const ());
         no_arg(app, sel_registerName(c"unhide".as_ptr()));
+        let msg: Msg = std::mem::transmute(objc_msgSend as *const ());
+        let current = msg(class, sel_registerName(c"currentApplication".as_ptr()));
         // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2)
+        let options = 1 | 2;
+        if !current.is_null() {
+            let from: FromApp = std::mem::transmute(objc_msgSend as *const ());
+            if from(
+                app,
+                sel_registerName(c"activateFromApplication:options:".as_ptr()),
+                current,
+                options,
+            ) != 0
+            {
+                return;
+            }
+        }
         let activate: WithOpts = std::mem::transmute(objc_msgSend as *const ());
         let _ = activate(
             app,
             sel_registerName(c"activateWithOptions:".as_ptr()),
-            1 | 2,
+            options,
         );
     }
 }
@@ -861,6 +901,17 @@ pub fn yield_focus() {
             return;
         }
         let order_out: Hide = std::mem::transmute(objc_msgSend as *const ());
+        let target_pid = PASTE_TARGET.load(Ordering::Relaxed);
+        let target = running_application(target_pid);
+        if !target.is_null() {
+            // 先把激活权交给打开面板之前的应用，系统才会让它接收随后的 ⌘V。
+            order_out(
+                app,
+                sel_registerName(c"yieldActivationToApplication:".as_ptr()),
+                target,
+            );
+            activate_pid(target_pid);
+        }
         for sel in [c"keyWindow".as_ptr(), c"mainWindow".as_ptr()] {
             let window = shared(app, sel_registerName(sel));
             if !window.is_null() {
@@ -873,6 +924,17 @@ pub fn yield_focus() {
             std::ptr::null_mut(),
         );
     }
+}
+
+/// 守护进程把打开面板前记下的进程号交给面板，面板让出前台时激活的就是它。
+pub fn set_paste_target(pid: i32) {
+    if pid > 0 {
+        PASTE_TARGET.store(pid, Ordering::Relaxed);
+    }
+}
+
+pub fn paste_target() -> i32 {
+    PASTE_TARGET.load(Ordering::Relaxed)
 }
 
 /// 唤出面板之前调用：记下当时的前台应用，粘贴时如果焦点还没回来就把它重新激活。
@@ -960,33 +1022,17 @@ fn objc_string(
     )
 }
 
-/// 等到前台不再是 Cliptray。面板的 `hide:` 是异步的，固定等 150ms 经常赶在切换完成之前。
-fn wait_until_another_app_is_front() {
-    const BUDGET: Duration = Duration::from_millis(500);
-    const SETTLE: Duration = Duration::from_millis(30);
-    let saved = PASTE_TARGET.load(Ordering::Relaxed);
+/// 把目标应用带到前台。等不到也不再改投“当前前台”：按键仍然发给这个进程。
+fn settle_on_target(pid: i32) {
+    raise_process(pid as u32);
     let start = Instant::now();
-    let mut raised = false;
+    let budget = Duration::from_millis(250);
     loop {
-        match front_process() {
-            Some(front) if !front.ours => {
-                std::thread::sleep(SETTLE);
-                match front_process() {
-                    Some(again) if again.ours => {}
-                    _ => return,
-                }
-            }
-            _ => {}
+        if front_process().is_some_and(|front| front.pid == pid) {
+            std::thread::sleep(Duration::from_millis(20));
+            return;
         }
-        let elapsed = start.elapsed();
-        if saved > 0 && !raised && elapsed >= Duration::from_millis(80) {
-            raise_process(saved as u32);
-            raised = true;
-        }
-        if elapsed >= BUDGET {
-            if front_process().is_some_and(|front| front.ours) {
-                eprintln!("模拟粘贴时 Cliptray 仍在前台，按键可能没送到原来的应用");
-            }
+        if start.elapsed() >= budget {
             return;
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -1064,6 +1110,43 @@ pub fn accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// 没有授权时弹出系统的「辅助功能」授权框（带「打开系统设置」按钮）。返回当前是否已授权。
+pub fn request_accessibility() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            count: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        let trusted = AXIsProcessTrustedWithOptions(options);
+        if !options.is_null() {
+            CFRelease(options);
+        }
+        trusted
+    }
+}
+
 pub(crate) fn event_flags(mods: Mods) -> u64 {
     (if mods.super_key {
         EVENT_FLAG_COMMAND
@@ -1074,44 +1157,95 @@ pub(crate) fn event_flags(mods: Mods) -> u64 {
         | (if mods.ctrl { EVENT_FLAG_CONTROL } else { 0 })
 }
 
-/// 向前台应用发送一次按键组合。修饰键直接写进事件标志，不受用户此刻按着的物理修饰键影响。
-pub fn send_key(spec: &HotkeySpec) -> Result<()> {
-    // 未授权时 CGEventPost 不报错，只是静默丢弃事件，所以要先检查。
-    anyhow::ensure!(
-        accessibility_trusted(),
-        "没有「辅助功能」授权：请在「系统设置 → 隐私与安全性 → 辅助功能」里允许启动 Cliptray 守护进程的程序"
-    );
-    let keycode = carbon_keycode(&spec.key)
-        .ok_or_else(|| anyhow!("macOS 没有对应的键位: {}", spec.key))? as u16;
-    let flags = event_flags(spec.mods);
-    // 点击历史后面板进程还要过一会儿才把前台还回去；这时发出去的 ⌘V 会打在自己身上，或紧跟点击被系统吞掉。
-    wait_until_another_app_is_front();
-    post_key_combo(keycode, flags)
+/// 修饰键按下的顺序。松开时反过来。
+pub(crate) fn modifier_keycodes(mods: Mods) -> Vec<u16> {
+    let mut keys = Vec::new();
+    if mods.ctrl {
+        keys.push(VK_CONTROL);
+    }
+    if mods.alt {
+        keys.push(VK_OPTION);
+    }
+    if mods.shift {
+        keys.push(VK_SHIFT);
+    }
+    if mods.super_key {
+        keys.push(VK_COMMAND);
+    }
+    keys
 }
 
-fn post_key_combo(keycode: u16, flags: u64) -> Result<()> {
+/// `(键码, 是否按下, 事件标志)`。修饰键单独按下再松开，避免只改 V 的标志被对方忽略。
+pub(crate) fn key_steps(keycode: u16, mods: Mods) -> Vec<(u16, bool, u64)> {
+    let flags = event_flags(mods);
+    let modifiers = modifier_keycodes(mods);
+    let mut steps = Vec::with_capacity(modifiers.len() * 2 + 2);
+    for &key in &modifiers {
+        steps.push((key, true, flags));
+    }
+    steps.push((keycode, true, flags));
+    steps.push((keycode, false, flags));
+    for &key in modifiers.iter().rev() {
+        steps.push((key, false, 0));
+    }
+    steps
+}
+
+/// 把一次按键组合发给打开面板之前的那个进程，而不是发给“此刻在前台的应用”。
+pub fn send_key(spec: &HotkeySpec) -> Result<()> {
+    // 未授权时 CGEventPost 不报错，只是静默丢弃事件，所以要先检查，并把授权框弹出来。
+    if !accessibility_trusted() {
+        request_accessibility();
+        anyhow::bail!(
+            "没有「辅助功能」授权，无法自动粘贴；内容已在剪切板中，可手动 ⌘V。请在「系统设置 → 隐私与安全性 → 辅助功能」里允许 Cliptray"
+        );
+    }
+    let keycode = carbon_keycode(&spec.key)
+        .ok_or_else(|| anyhow!("macOS 没有对应的键位: {}", spec.key))? as u16;
+    let saved = PASTE_TARGET.load(Ordering::Relaxed);
+    let target = if saved > 0 {
+        Some(saved)
+    } else {
+        front_process().filter(|front| !front.ours).map(|front| front.pid)
+    };
+    let Some(pid) = target else {
+        anyhow::bail!("没有记下要粘贴进去的应用，内容已在剪切板中，可手动粘贴");
+    };
+    // 点击会让菜单栏面板变成前台。按键若广播给“当前前台”，就会打在 Cliptray 自己身上。
+    settle_on_target(pid);
+    post_steps(pid, &key_steps(keycode, spec.mods))
+}
+
+fn post_steps(pid: i32, steps: &[(u16, bool, u64)]) -> Result<()> {
     let source = unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) };
     if !source.is_null() {
-        // 和这次点击共用 HID 事件源时，系统会在点击后约 0.25 秒内丢掉注入的按键。
+        // 和这次点击共用事件源时，系统会在点击后约 0.25 秒内丢掉注入的按键。
         unsafe { CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0) };
     }
-    let posted = post_down_up(source, keycode, flags);
+    let posted = post_steps_with(source, pid, steps);
     if !source.is_null() {
         unsafe { CFRelease(source) };
     }
     posted
 }
 
-fn post_down_up(source: *mut c_void, keycode: u16, flags: u64) -> Result<()> {
-    for (i, down) in [true, false].into_iter().enumerate() {
-        if i == 1 {
-            std::thread::sleep(Duration::from_millis(12));
+fn post_steps_with(source: *mut c_void, pid: i32, steps: &[(u16, bool, u64)]) -> Result<()> {
+    let base = unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) };
+    for (i, (keycode, down, flags)) in steps.iter().copied().enumerate() {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(8));
         }
         let event = unsafe { CGEventCreateKeyboardEvent(source, keycode, down) };
         anyhow::ensure!(!event.is_null(), "CGEventCreateKeyboardEvent 失败");
         unsafe {
             CGEventSetFlags(event, flags);
-            CGEventPost(HID_EVENT_TAP, event);
+            // 时间戳为 0 的事件在较新的 macOS 上会被丢掉。
+            CGEventSetTimestamp(event, base.saturating_add((i as u64) * 8_000_000));
+            if pid > 0 {
+                CGEventPostToPid(pid, event);
+            } else {
+                CGEventPost(SESSION_EVENT_TAP, event);
+            }
             CFRelease(event);
         }
     }
@@ -1247,6 +1381,21 @@ mod tests {
     fn front_process_has_a_pid() {
         let front = front_process().expect("NSWorkspace 应能返回前台应用");
         assert!(front.pid > 0);
+    }
+
+    #[test]
+    fn command_v_presses_command_around_v() {
+        let spec: HotkeySpec = "super+v".parse().unwrap();
+        let steps = key_steps(carbon_keycode("v").unwrap() as u16, spec.mods);
+        assert_eq!(
+            steps,
+            vec![
+                (0x37, true, EVENT_FLAG_COMMAND),
+                (0x09, true, EVENT_FLAG_COMMAND),
+                (0x09, false, EVENT_FLAG_COMMAND),
+                (0x37, false, 0),
+            ]
+        );
     }
 
     #[test]

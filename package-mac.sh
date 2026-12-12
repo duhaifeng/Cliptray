@@ -122,7 +122,12 @@ EOF
 printf 'APPL????' > "$app/Contents/PkgInfo"
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$app"
+  # 临时签名默认的指定要求是二进制的 cdhash，每次重新编译都会变，
+  # 「辅助功能」授权随之失效，自动粘贴就悄悄不工作。改成按标识符匹配，升级后授权仍然有效。
+  codesign --force --deep --sign - \
+    --identifier com.cliptray.app \
+    --requirements '=designated => identifier "com.cliptray.app"' \
+    "$app"
 fi
 
 zip="$root/dist/Cliptray_${version}_macos_${arch}.zip"

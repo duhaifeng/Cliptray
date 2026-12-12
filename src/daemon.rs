@@ -235,6 +235,11 @@ fn run_inner(
         "Cliptray 守护进程已启动，数据目录: {}",
         paths.data_dir.display()
     );
+    // 点击历史后自动粘贴要靠「辅助功能」授权；没有的话在启动时就提醒，别等到第一次粘贴失败。
+    if !platform::accessibility_trusted() {
+        eprintln!("还没有「辅助功能」授权，自动粘贴不会生效；正在请求授权");
+        platform::request_accessibility();
+    }
 
     let exe = std::env::current_exe().context("无法确定自身路径")?;
     let mut panel = Panel::new(exe.clone(), config_override.clone(), tx.clone());
@@ -245,6 +250,10 @@ fn run_inner(
     let mut last_maintenance = Instant::now();
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
+        // 面板没打开时持续记下前台应用。点菜单栏会先激活 Cliptray，那时再记就已经晚了。
+        if !panel.is_open() {
+            platform::note_paste_target();
+        }
         let wait = poll.saturating_sub(last_tick.elapsed());
         match rx.recv_timeout(wait) {
             Ok(Event::Hotkey) => panel.toggle(),
@@ -454,7 +463,10 @@ impl Panel {
                 return;
             }
             let session = self.sessions.start();
-            if self.send(PanelCommand::Show(session)) {
+            if self.send(PanelCommand::Show {
+                session,
+                target_pid: platform::paste_target(),
+            }) {
                 return;
             }
             self.sessions.stop();

@@ -80,14 +80,17 @@ pub struct Pick {
 /// （例如刚选完又立刻按了热键），不会把上一次的结果当成这一次的。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelCommand {
-    Show(u64),
+    Show { session: u64, target_pid: i32 },
     Hide,
 }
 
 impl PanelCommand {
     pub fn to_line(self) -> String {
         match self {
-            PanelCommand::Show(n) => format!("show {n}"),
+            PanelCommand::Show {
+                session,
+                target_pid,
+            } => format!("show {session} {target_pid}"),
             PanelCommand::Hide => "hide".to_owned(),
         }
     }
@@ -97,11 +100,17 @@ impl PanelCommand {
         if line == "hide" {
             return Some(PanelCommand::Hide);
         }
-        line.strip_prefix("show ")?
-            .trim()
-            .parse()
-            .ok()
-            .map(PanelCommand::Show)
+        let rest = line.strip_prefix("show ")?.trim();
+        let mut parts = rest.split_whitespace();
+        let session = parts.next()?.parse().ok()?;
+        let target_pid = match parts.next() {
+            Some(pid) => pid.parse().ok()?,
+            None => 0,
+        };
+        parts.next().is_none().then_some(PanelCommand::Show {
+            session,
+            target_pid,
+        })
     }
 }
 
@@ -245,9 +254,22 @@ mod tests {
 
     #[test]
     fn panel_protocol_roundtrips() {
-        for cmd in [PanelCommand::Show(42), PanelCommand::Hide] {
+        for cmd in [
+            PanelCommand::Show {
+                session: 42,
+                target_pid: 99,
+            },
+            PanelCommand::Hide,
+        ] {
             assert_eq!(PanelCommand::parse(&cmd.to_line()), Some(cmd));
         }
+        assert_eq!(
+            PanelCommand::parse("show 42"),
+            Some(PanelCommand::Show {
+                session: 42,
+                target_pid: 0,
+            })
+        );
         assert_eq!(PanelCommand::parse("show\n"), None);
         assert_eq!(PanelCommand::parse("show x"), None);
         assert_eq!(PanelCommand::parse("nope"), None);

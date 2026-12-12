@@ -12,7 +12,7 @@ The project mainly brings [iCopy](https://icopy.better365.cn) on macOS to Linux.
 
 ## Install
 
-**macOS (Apple Silicon).** Download `Cliptray_0.1.5_macos_arm64.zip` from the [v0.1.5 release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.5), unzip it, and open `Cliptray.app`.
+**macOS (Apple Silicon).** Download `Cliptray_0.1.6_macos_arm64.zip` from the [v0.1.6 release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.6), unzip it, and open `Cliptray.app`.
 
 If it will not open, macOS has quarantined the download. In the directory that contains the app, clear that flag and open it again:
 
