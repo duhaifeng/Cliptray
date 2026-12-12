@@ -1,0 +1,50 @@
+src/platform/macos.rs
+  s_4f07c0178f8f8b::t_8df0e8a1d9dab6 359-360
+  s_4f07c0178f8f8b::t_db5dcd6b6cb1eb 762,766,781-788,796-818,820-862,867-910
+  s_4f07c0178f8f8b::t_92f4fca0aada0a 13,15
+  s_4f07c0178f8f8b::t_0ff19a4989cef7 348-353
+  s_4f07c0178f8f8b::t_8e71b35325c10f 911,1151-1169
+  s_4f07c0178f8f8b::t_d663333c2b46c9 819
+  s_4f07c0178f8f8b::t_2e084c80dc2f28 863-866
+  s_4f07c0178f8f8b::t_d7cdca6c1dd868 1013
+  s_4f07c0178f8f8b::t_59a416c40e9e7d 912,1005-1012,1014-1028,1032
+  s_4f07c0178f8f8b::t_e05c0520377a2e 913
+src/picker/app.rs
+  s_4f07c0178f8f8b::t_4564074ed92226 171-175
+src/daemon.rs
+  s_4f07c0178f8f8b::t_29bc00456bda38 440,448-449
+src/main.rs
+  s_52df995473c5c6::t_ba8e29f940a2a4 1-2
+  s_52df995473c5c6::t_7a1eaa2246b3b9 110
+  s_52df995473c5c6::t_bdae8b29e1854e 147-179
+  s_52df995473c5c6::t_394f205ab95f18 380-395
+package-mac.sh
+  s_52df995473c5c6::t_6438905d156b10 49-51
+  s_52df995473c5c6::t_c50c8c2cc996ad 96
+src/platform/mod.rs
+  s_4f07c0178f8f8b::t_f88ce16001528a 317-322
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a12cc190c5b240c7d6fb53cac2af1be921b640d4",
+  "prompts": {},
+  "sessions": {
+    "s_4f07c0178f8f8b": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "e6e19c44-2133-4c7f-80fa-445dcbe98aed",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    },
+    "s_52df995473c5c6": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "330109d6-f074-4d84-928e-44a15c467a69",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
