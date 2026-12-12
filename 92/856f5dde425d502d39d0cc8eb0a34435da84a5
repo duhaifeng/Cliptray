@@ -1,0 +1,21 @@
+README.md
+  s_52df995473c5c6::t_7505ef9f52c11a 23,26
+README.zh-CN.md
+  s_52df995473c5c6::t_bd6d9adcc4c183 23,26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "92856f5dde425d502d39d0cc8eb0a34435da84a5",
+  "prompts": {},
+  "sessions": {
+    "s_52df995473c5c6": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "330109d6-f074-4d84-928e-44a15c467a69",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
