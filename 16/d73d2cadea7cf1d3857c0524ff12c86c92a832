@@ -1,0 +1,27 @@
+README.md
+  s_52df995473c5c6::t_9fde3016c792df 23,26
+  s_52df995473c5c6::t_537da855b79e38 15
+README.zh-CN.md
+  s_52df995473c5c6::t_a8263cc32441ac 15
+  s_52df995473c5c6::t_a81888d494ed34 23,26
+Cargo.toml
+  s_52df995473c5c6::t_ec2fe9f8f396d3 3
+Cargo.lock
+  s_52df995473c5c6::t_7dbdcf933fc427 613
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "16d73d2cadea7cf1d3857c0524ff12c86c92a832",
+  "prompts": {},
+  "sessions": {
+    "s_52df995473c5c6": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "330109d6-f074-4d84-928e-44a15c467a69",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
