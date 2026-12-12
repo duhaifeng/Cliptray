@@ -12,7 +12,7 @@ The project mainly brings [iCopy](https://icopy.better365.cn) on macOS to Linux.
 
 ## Install
 
-**macOS (Apple Silicon).** Download `Cliptray_0.1.3_macos_arm64.zip` from the [v0.1.3 release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.3), unzip it, and open `Cliptray.app`.
+**macOS (Apple Silicon).** Download `Cliptray_0.1.5_macos_arm64.zip` from the [v0.1.5 release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.5), unzip it, and open `Cliptray.app`.
 
 If it will not open, macOS has quarantined the download. In the directory that contains the app, clear that flag and open it again:
 
@@ -20,10 +20,10 @@ If it will not open, macOS has quarantined the download. In the directory that c
 xattr -dr com.apple.quarantine Cliptray.app
 ```
 
-**Debian / Ubuntu (amd64).** Download `cliptray_0.1.4_amd64.deb` from the [v0.1.4 release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.4):
+**Debian / Ubuntu (amd64).** Download `cliptray_0.1.5_amd64.deb` from the [v0.1.5 release](https://github.com/duhaifeng/Cliptray/releases/tag/v0.1.5):
 
 ```bash
-sudo dpkg -i cliptray_0.1.4_amd64.deb
+sudo dpkg -i cliptray_0.1.5_amd64.deb
 ```
 
 The package installs `/usr/bin/cliptray`, an application menu entry, and an XDG autostart file. A systemd user unit is installed but not enabled, so it does not start a second daemon next to the autostart entry.
