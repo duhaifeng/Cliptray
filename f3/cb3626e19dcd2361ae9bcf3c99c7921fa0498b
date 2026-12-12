@@ -1,0 +1,54 @@
+src/daemon.rs
+  s_4f07c0178f8f8b::t_fdb8b58352a5aa 466-469
+  s_4f07c0178f8f8b::t_2cf08bfa979343 238-242
+  s_4f07c0178f8f8b::t_5e328c56900ea6 253-256
+README.md
+  s_4f07c0178f8f8b::t_19a4ee2833daf8 15
+src/ipc.rs
+  s_4f07c0178f8f8b::t_a3542b732848c3 257-263,266-272
+  s_4f07c0178f8f8b::t_5733d390f8eb9e 83,90-93,103-113
+package-mac.sh
+  s_4f07c0178f8f8b::t_f05d89e45be9df 125-130
+src/platform/mod.rs
+  s_4f07c0178f8f8b::t_63f921881625a5 325-344
+  s_4f07c0178f8f8b::t_fe8eb25265982b 533-544
+src/platform/macos.rs
+  s_4f07c0178f8f8b::t_eae1f77822ca92 1387-1400
+  s_4f07c0178f8f8b::t_c37a6609df01d6 373,375-379
+  s_4f07c0178f8f8b::t_3be0ca88ddbf13 938,1160-1194,1205-1216,1219,1222,1225,1232-1236,1242-1248
+  s_4f07c0178f8f8b::t_1c406ae00c0316 1196-1202
+  s_4f07c0178f8f8b::t_41ded56e467de7 904-914,929-937
+  s_4f07c0178f8f8b::t_65eef6b57e411f 348-349,352-357
+  s_4f07c0178f8f8b::t_b3bae7e2b2fcb5 1025-1027,1029,1031-1033,1035
+  s_4f07c0178f8f8b::t_29d225e5b55843 1113-1114,1116-1149
+  s_4f07c0178f8f8b::t_c02d5c3d08d35a 824-825,827-830,834-835,838,841-854,859-860,862-874,879
+  s_4f07c0178f8f8b::t_b5417ba7e30655 1115
+  s_4f07c0178f8f8b::t_3ea2a90516c067 939
+  s_4f07c0178f8f8b::t_7f9884a051834f 1386
+README.zh-CN.md
+  s_4f07c0178f8f8b::t_8fa905285766b2 15
+src/picker/app.rs
+  s_4f07c0178f8f8b::t_38fdc40ab3b9a4 218-219
+  s_4f07c0178f8f8b::t_675091c74be6e3 1656-1660
+  s_4f07c0178f8f8b::t_c2ca5c12b1133c 200-207
+Cargo.toml
+  s_4f07c0178f8f8b::t_e713132993670d 3
+Cargo.lock
+  s_4f07c0178f8f8b::t_2149d22d06099b 613
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f3cb3626e19dcd2361ae9bcf3c99c7921fa0498b",
+  "prompts": {},
+  "sessions": {
+    "s_4f07c0178f8f8b": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "e6e19c44-2133-4c7f-80fa-445dcbe98aed",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
