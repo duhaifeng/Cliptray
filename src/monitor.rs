@@ -88,7 +88,7 @@ impl Monitor {
         if change.is_some() && change == self.last_change {
             return Ok(Captured::Nothing);
         }
-        let content = backend.read()?;
+        let mut content = backend.read()?;
         let Some(digest) = content.digest() else {
             // 剪切板被清空：之后再次复制同样的内容应当被视作新的复制。
             self.last_digest = None;
@@ -101,12 +101,16 @@ impl Monitor {
         // 先记下摘要：被跳过的内容也不应在每个轮询周期被重新评估。
         let previous = self.last_digest.replace(digest);
 
-        if let ClipContent::Text { text, .. } = &content {
+        if let ClipContent::Text { text, html } = &mut content {
             if text.trim().is_empty() {
                 return Ok(Captured::Skipped(SkipReason::Blank));
             }
             if text.len() > cfg.max_text_bytes {
                 return Ok(Captured::Skipped(SkipReason::TooLarge));
+            }
+            // 表格软件复制时常是文字很少、HTML 很大：只丢格式，文字照常记录。
+            if html.as_ref().is_some_and(|h| h.len() > cfg.max_text_bytes) {
+                *html = None;
             }
         }
         let source = app.current();
@@ -295,6 +299,23 @@ mod tests {
             Captured::Skipped(SkipReason::TooLarge)
         );
         assert_eq!(s.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn oversized_html_is_dropped_but_the_text_is_kept() {
+        let (_d, mut s, mut cb, mut m, mut cfg) = setup();
+        cfg.max_text_bytes = 5;
+        cb.content = Some(ClipContent::Text {
+            text: "cell".into(),
+            html: Some("<td>cell</td>".into()),
+        });
+        for t in [1.0, 2.0] {
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, t).unwrap();
+        }
+        let it = s.latest().unwrap().unwrap();
+        assert_eq!((it.kind, it.html), (ItemKind::Text, None));
+        assert_eq!(it.text.as_deref(), Some("cell"));
+        assert_eq!((s.count().unwrap(), it.created_at), (1, 1.0));
     }
 
     #[test]

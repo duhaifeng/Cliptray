@@ -69,6 +69,7 @@ pub struct Config {
     /// 图片占用磁盘上限（MiB），0 为不限（iCopy 的“占用磁盘空间大小限制”）。
     pub disk_limit_mb: u64,
     /// 单条文本最大字节数，超出则不记录，避免超大剪切板拖垮内存。
+    /// 文本没超、只有富文本的 HTML 超了时，丢掉格式按纯文本记录。
     pub max_text_bytes: usize,
     /// 来源应用黑名单：按应用名（X11 为 WM_CLASS，macOS 为应用显示名）大小写不敏感地精确匹配。
     pub blacklist: Vec<String>,
