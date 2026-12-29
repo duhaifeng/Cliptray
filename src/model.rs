@@ -324,6 +324,9 @@ fn strip_markup(s: &str) -> String {
     let mut extra = std::collections::HashSet::new();
     let mut i = 0;
     let mut stripped_tags = false;
+    // 某种结尾从这里往后找不到，再往后也不会有。记下来不再找，否则耗时随长度平方增长。
+    let (mut no_comment_end, mut no_gt) = (false, false);
+    let mut unclosed: Vec<String> = Vec::new();
     while i < bytes.len() {
         if bytes[i] != b'<' {
             let ch = s[i..].chars().next().unwrap();
@@ -333,19 +336,21 @@ fn strip_markup(s: &str) -> String {
             i += ch.len_utf8();
             continue;
         }
-        if s[i..].starts_with("<!--") {
+        if !no_comment_end && s[i..].starts_with("<!--") {
             if let Some(end) = s[i + 4..].find("-->") {
                 i += 4 + end + 3;
                 stripped_tags = true;
                 continue;
             }
+            no_comment_end = true;
         }
-        if s[i..].starts_with("<!") || s[i..].starts_with("<?") {
+        if !no_gt && (s[i..].starts_with("<!") || s[i..].starts_with("<?")) {
             if let Some(end) = s[i..].find('>') {
                 i += end + 1;
                 stripped_tags = true;
                 continue;
             }
+            no_gt = true;
         }
         if let Some(tag) = parse_tag(s, i) {
             let lower = tag.name.to_ascii_lowercase();
@@ -355,16 +360,24 @@ fn strip_markup(s: &str) -> String {
                 if !tag.closing && tag.has_attr {
                     extra.insert(lower.clone());
                 }
-                if (lower == "script" || lower == "style") && !tag.closing {
-                    let close = format!("</{lower}");
-                    let rest = s[tag.end..].to_ascii_lowercase();
-                    if let Some(rel) = rest.find(&close)
-                        && let Some(gt) = s[tag.end + rel..].find('>')
+                if (lower == "script" || lower == "style")
+                    && !tag.closing
+                    && !unclosed.contains(&lower)
+                {
+                    let close = s[tag.end..].match_indices("</").find(|(at, _)| {
+                        let name = tag.end + at + 2;
+                        bytes[name..]
+                            .get(..lower.len())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(lower.as_bytes()))
+                    });
+                    if let Some((at, _)) = close
+                        && let Some(gt) = s[tag.end + at..].find('>')
                     {
-                        i = tag.end + rel + gt + 1;
+                        i = tag.end + at + gt + 1;
                         stripped_tags = true;
                         continue;
                     }
+                    unclosed.push(lower.clone());
                 }
                 if is_break_tag(&lower) && (tag.closing || lower == "br" || lower == "hr") {
                     if !out.ends_with('\n') {
@@ -395,6 +408,7 @@ struct HtmlTag<'a> {
     has_attr: bool,
 }
 
+/// 引号外又出现 `<` 说明前一个 `<` 不是标签，这样每段内容只会扫一遍。
 fn parse_tag<'a>(s: &'a str, start: usize) -> Option<HtmlTag<'a>> {
     let bytes = s.as_bytes();
     let mut i = start + 1;
@@ -429,6 +443,9 @@ fn parse_tag<'a>(s: &'a str, start: usize) -> Option<HtmlTag<'a>> {
             quote = Some(c);
             i += 1;
             continue;
+        }
+        if c == b'<' {
+            return None;
         }
         if c == b'>' {
             let raw_attr = &s[attr_start..i];
@@ -584,9 +601,8 @@ fn decode_entities(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&'
-            && let Some(semi) = s[i + 1..].find(';')
+            && let Some(semi) = bytes[i + 1..].iter().take(17).position(|b| *b == b';')
             && semi > 0
-            && semi <= 16
             && let Some(ch) = decode_entity(&s[i + 1..i + 1 + semi])
         {
             out.push(ch);
@@ -697,6 +713,33 @@ mod tests {
             "if a < b && c > d { Vec<String> }"
         );
         assert_eq!(strip_style_marks("a\u{200b}b\u{feff}"), "ab");
+    }
+
+    #[test]
+    fn stripping_styles_stays_fast_on_long_input() {
+        let mut slow = Vec::new();
+        for unit in [
+            "<style>",
+            "<script>x</script>",
+            "<!--",
+            "<!",
+            "<x ",
+            "<b ",
+            "&",
+        ] {
+            let input = unit.repeat(200_000 / unit.len());
+            let start = std::time::Instant::now();
+            strip_style_marks(&input);
+            if start.elapsed() > std::time::Duration::from_secs(1) {
+                slow.push((unit, start.elapsed()));
+            }
+        }
+        assert!(slow.is_empty(), "{slow:?}");
+    }
+
+    #[test]
+    fn unclosed_tag_does_not_swallow_the_next_one() {
+        assert_eq!(strip_style_marks("a <b and <b>c</b>"), "a <b and c");
     }
 
     #[test]
