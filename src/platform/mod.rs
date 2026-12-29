@@ -226,6 +226,30 @@ pub struct StatusIcon {
     pub visible: bool,
 }
 
+/// 返回剪切板变化计数的函数；连接断开后返回 `None`。
+pub type ChangeCounter = Box<dyn FnMut() -> Option<u64> + Send>;
+
+/// 剪切板变化计数。数不出来的平台返回 `None`，监控会退回到每轮读内容。
+/// Linux 上只在 arboard 走 X11 时可用：X11 会话，以及不支持 data-control 的 GNOME Wayland。
+/// 其他 Wayland 桌面上 arboard 直接读 Wayland 剪切板，XWayland 的通知不一定跟得上，不能用。
+pub fn clipboard_counter() -> Option<ChangeCounter> {
+    #[cfg(target_os = "linux")]
+    {
+        if session() != Session::X11 && !is_gnome_wayland() {
+            return None;
+        }
+        x11::clipboard_counter().ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Box::new(macos::pasteboard_change_count))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 pub fn active_app() -> Box<dyn ActiveApp> {
     #[cfg(target_os = "linux")]
     {

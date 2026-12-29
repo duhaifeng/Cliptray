@@ -1,7 +1,6 @@
 //! 剪切板监控：轮询 -> 去重 / 过滤 -> 入库。以及把历史条目写回剪切板。
 //!
-//! iCopy 用 `NSPasteboard.changeCount` 的定时轮询探测变化；Linux 没有等价计数，
-//! 这里改为比对内容摘要。
+//! 先看后端的变化计数，没变就不读内容；计数变了或后端数不出来时，再读内容比对摘要。
 
 use std::path::PathBuf;
 
@@ -49,6 +48,8 @@ pub enum Captured {
 #[derive(Default)]
 pub struct Monitor {
     last_digest: Option<String>,
+    /// 处理完 `last_digest` 那份内容时的变化计数。读到空内容或出错时不更新，下轮会接着读。
+    last_change: Option<u64>,
 }
 
 impl Monitor {
@@ -58,19 +59,20 @@ impl Monitor {
 
     /// 启动时把当前剪切板内容当作已处理，避免重启守护进程就把旧内容当新内容重复入库。
     pub fn prime(&mut self, backend: &mut impl ClipboardBackend) {
+        let change = backend.change_count();
         if let Ok(c) = backend.read() {
             self.last_digest = c.digest();
+            self.last_change = change.filter(|_| self.last_digest.is_some());
         }
     }
 
     /// 自己写入剪切板之后调用，把当前内容当作已处理。
     /// 以读回的内容为准：系统剪切板可能改写它（macOS 上 arboard 会给 HTML 包一层外壳）。
     pub fn note_self_write(&mut self, backend: &mut impl ClipboardBackend, written: &ClipContent) {
-        self.last_digest = backend
-            .read()
-            .ok()
-            .and_then(|c| c.digest())
-            .or_else(|| written.digest());
+        let change = backend.change_count();
+        let read_back = backend.read().ok().and_then(|c| c.digest());
+        self.last_change = change.filter(|_| read_back.is_some());
+        self.last_digest = read_back.or_else(|| written.digest());
     }
 
     pub fn poll(
@@ -81,12 +83,18 @@ impl Monitor {
         cfg: &Config,
         now: f64,
     ) -> Result<Captured> {
+        // 计数要在读内容之前取：读取期间又有变化时，下轮的计数会不同，不会漏掉。
+        let change = backend.change_count();
+        if change.is_some() && change == self.last_change {
+            return Ok(Captured::Nothing);
+        }
         let content = backend.read()?;
         let Some(digest) = content.digest() else {
             // 剪切板被清空：之后再次复制同样的内容应当被视作新的复制。
             self.last_digest = None;
             return Ok(Captured::Nothing);
         };
+        let previous_change = std::mem::replace(&mut self.last_change, change);
         if self.last_digest.as_deref() == Some(digest.as_str()) {
             return Ok(Captured::Nothing);
         }
@@ -129,9 +137,10 @@ impl Monitor {
             };
             Ok(Captured::Stored(store.insert(&item)?))
         })();
-        // 入库失败（磁盘满、数据库忙）时退回上一个摘要，下个周期重试。
+        // 入库失败（磁盘满、数据库忙）时退回上一个摘要和计数，下个周期重试。
         if stored.is_err() {
             self.last_digest = previous;
+            self.last_change = previous_change;
         }
         stored
     }
@@ -321,8 +330,69 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_count_skips_reading_the_clipboard() {
+        let (_d, mut s, mut cb, mut m, cfg) = setup();
+        cb.content = Some(text("a"));
+        cb.changes = Some(1);
+        for t in [1.0, 2.0, 3.0] {
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, t).unwrap();
+        }
+        assert_eq!(cb.reads, 1);
+
+        cb.content = Some(text("b"));
+        cb.changes = Some(2);
+        assert!(matches!(
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 4.0)
+                .unwrap(),
+            Captured::Stored(InsertOutcome::Inserted(_))
+        ));
+        assert_eq!(cb.reads, 2);
+    }
+
+    #[test]
+    fn primed_and_self_written_content_is_not_read_again() {
+        let (_d, mut s, mut cb, mut m, cfg) = setup();
+        cb.content = Some(text("before start"));
+        cb.changes = Some(1);
+        m.prime(&mut cb);
+        m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 1.0)
+            .unwrap();
+        assert_eq!(cb.reads, 1);
+
+        let c = text("pasted by us");
+        cb.write(&c).unwrap();
+        cb.changes = Some(2);
+        m.note_self_write(&mut cb, &c);
+        m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 2.0)
+            .unwrap();
+        assert_eq!(cb.reads, 2);
+    }
+
+    /// 占有者刚换、数据还没准备好时会读到空内容或读取失败，这时计数不变也要接着读。
+    #[test]
+    fn empty_or_failed_read_is_retried_even_if_count_is_unchanged() {
+        let (_d, mut s, mut cb, mut m, cfg) = setup();
+        cb.changes = Some(1);
+        m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 1.0)
+            .unwrap();
+        cb.fail_reads = true;
+        assert!(
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 2.0)
+                .is_err()
+        );
+        cb.fail_reads = false;
+        cb.content = Some(text("late"));
+        assert!(matches!(
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 3.0)
+                .unwrap(),
+            Captured::Stored(InsertOutcome::Inserted(_))
+        ));
+    }
+
+    #[test]
     fn failed_store_is_retried_on_the_next_poll() {
         let (d, mut s, mut cb, mut m, cfg) = setup();
+        cb.changes = Some(1);
         cb.content = Some(ClipContent::Image {
             rgba: vec![1; 4 * 4 * 4],
             width: 4,

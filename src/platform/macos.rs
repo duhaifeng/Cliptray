@@ -959,6 +959,25 @@ pub(crate) fn is_our_process(bundle_id: Option<&str>, exe_name: Option<&str>) ->
         || matches!(exe_name, Some("cliptray" | "cliptray-launcher"))
 }
 
+/// `NSPasteboard.changeCount`：任何应用写剪切板都会让它变大。
+pub fn pasteboard_change_count() -> Option<u64> {
+    type Msg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type Count = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+    unsafe {
+        let class = objc_getClass(c"NSPasteboard".as_ptr());
+        if class.is_null() {
+            return None;
+        }
+        let msg: Msg = std::mem::transmute(objc_msgSend as *const ());
+        let pasteboard = msg(class, sel_registerName(c"generalPasteboard".as_ptr()));
+        if pasteboard.is_null() {
+            return None;
+        }
+        let count: Count = std::mem::transmute(objc_msgSend as *const ());
+        Some(count(pasteboard, sel_registerName(c"changeCount".as_ptr())) as u64)
+    }
+}
+
 fn front_process() -> Option<FrontProcess> {
     use std::ffi::c_char;
     type Msg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;

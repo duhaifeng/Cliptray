@@ -61,18 +61,25 @@ impl ClipContent {
 }
 
 pub trait ClipboardBackend {
+    /// 剪切板变化计数，数值不变说明内容没有换过。`None` 表示这个后端数不出来，只能读内容比对。
+    fn change_count(&mut self) -> Option<u64> {
+        None
+    }
     fn read(&mut self) -> Result<ClipContent>;
     fn write(&mut self, content: &ClipContent) -> Result<()>;
 }
 
 pub struct SystemClipboard {
     inner: arboard::Clipboard,
+    counter: Option<crate::platform::ChangeCounter>,
 }
 
 impl SystemClipboard {
     pub fn new() -> Result<Self> {
         Ok(SystemClipboard {
             inner: arboard::Clipboard::new()?,
+            // 见 src/platform/mod.rs
+            counter: crate::platform::clipboard_counter(),
         })
     }
 }
@@ -87,6 +94,10 @@ fn available<T>(r: Result<T, arboard::Error>) -> Result<Option<T>> {
 }
 
 impl ClipboardBackend for SystemClipboard {
+    fn change_count(&mut self) -> Option<u64> {
+        self.counter.as_mut().and_then(|count| count())
+    }
+
     fn read(&mut self) -> Result<ClipContent> {
         // 文件 > 图片 > 文本：文件管理器复制文件时常同时带路径文本，应按文件记录。
         if let Some(files) = available(self.inner.get().file_list())?
@@ -140,11 +151,18 @@ pub mod testing {
     pub struct MemoryClipboard {
         pub content: Option<ClipContent>,
         pub fail_reads: bool,
+        pub reads: usize,
+        pub changes: Option<u64>,
         pub writes: Vec<ClipContent>,
     }
 
     impl ClipboardBackend for MemoryClipboard {
+        fn change_count(&mut self) -> Option<u64> {
+            self.changes
+        }
+
         fn read(&mut self) -> Result<ClipContent> {
+            self.reads += 1;
             if self.fail_reads {
                 anyhow::bail!("occupied");
             }

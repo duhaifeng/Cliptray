@@ -365,19 +365,37 @@ impl Store {
     }
 
     pub fn delete(&mut self, id: i64) -> Result<bool> {
-        let file: Option<Option<String>> = self
-            .conn
-            .query_row(
-                "select filepath from t_data where id = ? and pastetype = ?",
-                rusqlite::params![id, ItemKind::Image.as_i64()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let n = self.conn.execute("delete from t_data where id = ?", [id])?;
-        if let Some(Some(name)) = file {
-            self.remove_image_file(&name);
+        Ok(self.delete_all(&[id])? > 0)
+    }
+
+    /// 在一个事务里删除多条，返回实际删除的条数。
+    /// 图片文件等提交成功后再删，中途失败时记录和图片都还在。
+    fn delete_all(&mut self, ids: &[i64]) -> Result<usize> {
+        // 定期清理多半没有要删的，不必为此去抢写锁。
+        if ids.is_empty() {
+            return Ok(0);
         }
-        Ok(n > 0)
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut images: Vec<String> = Vec::new();
+        let mut removed = 0;
+        {
+            let mut find = tx.prepare("select filepath from t_data where id = ? and pastetype = ?")?;
+            let mut delete = tx.prepare("delete from t_data where id = ?")?;
+            for id in ids {
+                let file: Option<Option<String>> = find
+                    .query_row(rusqlite::params![id, ItemKind::Image.as_i64()], |r| r.get(0))
+                    .optional()?;
+                images.extend(file.flatten());
+                removed += delete.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        for name in &images {
+            self.remove_image_file(name);
+        }
+        Ok(removed)
     }
 
     /// 按标签清空；`keep_favorites` 为真时保留收藏。返回删除条数。
@@ -401,10 +419,7 @@ impl Store {
             stmt.query_map(params_from_iter(params), |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        for id in &ids {
-            self.delete(*id)?;
-        }
-        Ok(ids.len())
+        self.delete_all(&ids)
     }
 
     /// 删除早于 `cutoff` 的非收藏条目（对应 iCopy 的“存储时间限制”）。
@@ -416,10 +431,7 @@ impl Store {
             stmt.query_map([cutoff], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        for id in &ids {
-            self.delete(*id)?;
-        }
-        Ok(ids.len())
+        self.delete_all(&ids)
     }
 
     /// 图片总占用超过 `max_bytes` 时，从最旧的非收藏图片开始删除（对应“占用磁盘空间大小限制”）。
@@ -436,7 +448,7 @@ impl Store {
             stmt.query_map([ItemKind::Image.as_i64()], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        let mut removed = 0;
+        let mut ids = Vec::new();
         for (id, name) in candidates {
             if total <= max_bytes {
                 break;
@@ -444,11 +456,10 @@ impl Store {
             let size = fs::metadata(self.image_path(&name))
                 .map(|m| m.len())
                 .unwrap_or(0);
-            self.delete(id)?;
+            ids.push(id);
             total = total.saturating_sub(size);
-            removed += 1;
         }
-        Ok(removed)
+        self.delete_all(&ids)
     }
 
     // ---- 图片文件 ----
@@ -834,6 +845,28 @@ mod tests {
             .map(|i| i.text.unwrap())
             .collect();
         assert_eq!(got, ["n2", "n1"]);
+    }
+
+    #[test]
+    fn failed_clear_keeps_every_row_and_image() {
+        let (_d, mut s) = store();
+        let (file, digest) = s.save_png(&[1; 16], 2, 2).unwrap();
+        s.insert(&Item::image(file.clone(), (2, 2), digest, None, 1.0))
+            .unwrap();
+        s.insert(&text("locked", 2.0)).unwrap();
+        s.conn
+            .execute_batch(
+                "create trigger t before delete on t_data when old.text = 'locked'
+                 begin select raise(abort, 'locked'); end",
+            )
+            .unwrap();
+        assert!(s.clear(Tag::All, false).is_err());
+        assert_eq!(s.count().unwrap(), 2);
+        assert!(s.image_path(&file).exists());
+
+        s.conn.execute_batch("drop trigger t").unwrap();
+        assert_eq!(s.clear(Tag::All, false).unwrap(), 2);
+        assert!(!s.image_path(&file).exists());
     }
 
     #[test]

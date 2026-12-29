@@ -25,7 +25,7 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", features = ["blocking"] }
-x11rb = { version = "0.14.0", features = ["xtest"] }
+x11rb = { version = "0.14.0", features = ["xfixes", "xtest"] }
 zbus = "5"
 
 # eframe 没有转出 winit；面板要用它把 macOS 激活策略设成 Accessory（不出现在 Dock），

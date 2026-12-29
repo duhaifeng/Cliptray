@@ -1,5 +1,5 @@
 //! X11 实现：全局热键（XGrabKey）、前台应用（_NET_ACTIVE_WINDOW + WM_CLASS）、
-//! 鼠标位置、XTest 合成按键。
+//! 鼠标位置、XTest 合成按键、剪切板变化计数（XFixes）。
 
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
+use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, GrabMode, KeyButMask};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -240,6 +241,31 @@ impl ActiveApp for X11ActiveApp {
     fn current(&mut self) -> Option<String> {
         self.query().ok().flatten()
     }
+}
+
+/// 订阅 CLIPBOARD 的占有者变化，每来一次通知计数加一。
+/// 同一个窗口再次复制也会有通知，占有者退出同样算变化。
+pub fn clipboard_counter() -> Result<super::ChangeCounter> {
+    let (conn, root) = connect()?;
+    conn.xfixes_query_version(5, 0)?.reply()?;
+    let clipboard = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    conn.xfixes_select_selection_input(
+        root,
+        clipboard,
+        SelectionEventMask::SET_SELECTION_OWNER
+            | SelectionEventMask::SELECTION_WINDOW_DESTROY
+            | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+    )?
+    .check()?;
+    let mut changes = 0;
+    Ok(Box::new(move || {
+        while let Some(event) = conn.poll_for_event().ok()? {
+            if matches!(event, Event::XfixesSelectionNotify(_)) {
+                changes += 1;
+            }
+        }
+        Some(changes)
+    }))
 }
 
 /// 根窗口尺寸（物理像素；多显示器时是所有显示器拼起来的范围）。
