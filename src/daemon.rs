@@ -198,7 +198,6 @@ fn run_inner(
 ) -> Result<()> {
     let store = Store::open(&paths.data_dir)?;
     let backend = SystemClipboard::new().context("无法访问系统剪切板")?;
-    let poll = Duration::from_millis(cfg.poll_interval_ms);
     let hotkey = cfg.hotkey.clone();
 
     let mut core = Core::new(
@@ -257,6 +256,8 @@ fn run_inner(
         if !panel.is_open() {
             platform::note_paste_target();
         }
+        // 每轮重新取，重新加载配置后立即生效。
+        let poll = Duration::from_millis(core.cfg.poll_interval_ms);
         let wait = poll.saturating_sub(last_tick.elapsed());
         match rx.recv_timeout(wait) {
             Ok(Event::Hotkey) => panel.toggle(),

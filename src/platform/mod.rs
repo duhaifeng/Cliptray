@@ -632,7 +632,7 @@ fn wtype(spec: &HotkeySpec) -> Result<()> {
         .status()
         .map_err(|e| {
             anyhow::anyhow!(
-                "Wayland 下模拟粘贴需要安装 wtype（{e}）；也可把 auto_paste 相关行为改为只复制"
+                "Wayland 下模拟粘贴需要安装 wtype（{e}）；也可以在面板里用“拷贝”，再手动粘贴"
             )
         })?;
     anyhow::ensure!(status.success(), "wtype 执行失败: {status}");
@@ -653,15 +653,7 @@ pub(crate) fn wtype_args(spec: &HotkeySpec) -> Vec<String> {
             args.extend(["-M".to_owned(), name.to_owned()]);
         }
     }
-    let key = match spec.key.as_str() {
-        "enter" => "Return".to_owned(),
-        "esc" => "Escape".to_owned(),
-        "insert" => "Insert".to_owned(),
-        "space" => "space".to_owned(),
-        "tab" => "Tab".to_owned(),
-        other => other.to_owned(),
-    };
-    args.extend(["-k".to_owned(), key]);
+    args.extend(["-k".to_owned(), spec.x_key_name()]);
     for (on, name) in mods.iter().rev() {
         if *on {
             args.extend(["-m".to_owned(), (*name).to_owned()]);
@@ -692,5 +684,14 @@ mod tests {
             wtype_args(&spec),
             ["-M", "shift", "-k", "Insert", "-m", "shift"]
         );
+    }
+
+    #[test]
+    fn wtype_uses_x_key_names() {
+        for (hotkey, name) in [("shift+delete", "Delete"), ("f5", "F5"), ("ctrl+.", "period")] {
+            let args = wtype_args(&hotkey.parse().unwrap());
+            let at = args.iter().position(|a| a == "-k").unwrap();
+            assert_eq!(args[at + 1], name, "{hotkey}");
+        }
     }
 }

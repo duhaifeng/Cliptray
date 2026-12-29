@@ -149,7 +149,13 @@ impl HotkeySpec {
                 out.push_str(name);
             }
         }
-        let key = match self.key.as_str() {
+        out.push_str(&self.x_key_name());
+        out
+    }
+
+    /// 主键的 X keysym 名（`Return`、`Page_Up`、`F5`）。GNOME 的 accelerator 和 `wtype -k` 都用这套名字。
+    pub fn x_key_name(&self) -> String {
+        let name = match self.key.as_str() {
             "space" => "space",
             "enter" => "Return",
             "esc" => "Escape",
@@ -177,15 +183,13 @@ impl HotkeySpec {
             "." => "period",
             "/" => "slash",
             other => {
-                if let Some(n) = other.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
-                    out.push_str(&format!("F{n}"));
-                    return out;
-                }
-                other
+                return match other.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
+                    Some(n) => format!("F{n}"),
+                    None => other.to_owned(),
+                };
             }
         };
-        out.push_str(key);
-        out
+        name.to_owned()
     }
 
     /// X11 keysym。ASCII 字符的 keysym 等于其 Latin-1 码点（小写）。
