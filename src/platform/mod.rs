@@ -449,9 +449,7 @@ pub fn pick_save_file(suggested: &std::path::Path, message: &str) -> FilePick {
 
 #[cfg(not(target_os = "macos"))]
 fn linux_file_dialog(message: &str, initial: Option<&std::path::Path>, save: bool) -> FilePick {
-    let suggested = initial
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let suggested = initial.map(|p| p.display().to_string()).unwrap_or_default();
     let zenity = if save {
         vec![
             "--file-selection".to_owned(),
@@ -676,7 +674,11 @@ mod tests {
 
     #[test]
     fn wtype_uses_x_key_names() {
-        for (hotkey, name) in [("shift+delete", "Delete"), ("f5", "F5"), ("ctrl+.", "period")] {
+        for (hotkey, name) in [
+            ("shift+delete", "Delete"),
+            ("f5", "F5"),
+            ("ctrl+.", "period"),
+        ] {
             let args = wtype_args(&hotkey.parse().unwrap());
             let at = args.iter().position(|a| a == "-k").unwrap();
             assert_eq!(args[at + 1], name, "{hotkey}");

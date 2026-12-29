@@ -266,10 +266,7 @@ enum ImportFail {
 }
 
 #[cfg(target_os = "macos")]
-fn import_at(
-    data_dir: &std::path::Path,
-    source: &std::path::Path,
-) -> Result<ImportReport> {
+fn import_at(data_dir: &std::path::Path, source: &std::path::Path) -> Result<ImportReport> {
     let mut store = Store::open(data_dir)?;
     crate::icopy::import(&mut store, source)
 }
@@ -348,9 +345,7 @@ impl SettingsApp {
             Some(PathBuf::from(raw))
         };
         let Some(source) = source else {
-            self.import_note = Some(Err(
-                self.word(MenuWord::ImportNotFound).to_owned(),
-            ));
+            self.import_note = Some(Err(self.word(MenuWord::ImportNotFound).to_owned()));
             return;
         };
         // 留空时用的是找出来的目录，写回输入框，方便选中复制。
@@ -407,9 +402,7 @@ impl SettingsApp {
         // 工作线程已经读完，可以结束上一次点选的作用域。
         self.import_access = None;
         let Some(result) = ready else {
-            self.import_note = Some(Err(
-                self.word(MenuWord::ImportInterrupted).to_owned(),
-            ));
+            self.import_note = Some(Err(self.word(MenuWord::ImportInterrupted).to_owned()));
             return;
         };
         match result {
@@ -418,9 +411,7 @@ impl SettingsApp {
             }
             Err(ImportFail::NeedPick) => {
                 if after_pick {
-                    self.import_note = Some(Err(
-                        self.word(MenuWord::ImportDenied).to_owned(),
-                    ));
+                    self.import_note = Some(Err(self.word(MenuWord::ImportDenied).to_owned()));
                 } else if let Some(source) = source {
                     self.import_with_user_pick(ctx, &source);
                 }
@@ -438,9 +429,7 @@ impl SettingsApp {
         let Some(picked) =
             crate::platform::pick_existing(Some(source), self.word(MenuWord::ImportPick))
         else {
-            self.import_note = Some(Err(
-                self.word(MenuWord::ImportDenied).to_owned(),
-            ));
+            self.import_note = Some(Err(self.word(MenuWord::ImportDenied).to_owned()));
             return;
         };
         let path = picked.path.clone();
@@ -487,7 +476,10 @@ impl SettingsApp {
         let picked = if save {
             crate::platform::pick_save_file(&suggested, message)
         } else {
-            crate::platform::pick_open_file(Some(suggested.parent().unwrap_or(Path::new("."))), message)
+            crate::platform::pick_open_file(
+                Some(suggested.parent().unwrap_or(Path::new("."))),
+                message,
+            )
         };
         match picked {
             crate::platform::FilePick::Chosen(picked) => {
@@ -498,9 +490,7 @@ impl SettingsApp {
             }
             crate::platform::FilePick::Cancelled => None,
             crate::platform::FilePick::Unavailable => {
-                self.transfer_note = Some(Err(
-                    self.word(MenuWord::TransferNeedPath).to_owned(),
-                ));
+                self.transfer_note = Some(Err(self.word(MenuWord::TransferNeedPath).to_owned()));
                 None
             }
         }
@@ -560,9 +550,7 @@ impl SettingsApp {
         // 后台已经读写完，可以结束文件面板给的作用域。
         self.transfer_access = None;
         let Some(result) = ready else {
-            self.transfer_note = Some(Err(
-                self.word(MenuWord::ImportInterrupted).to_owned(),
-            ));
+            self.transfer_note = Some(Err(self.word(MenuWord::ImportInterrupted).to_owned()));
             return;
         };
         self.transfer_note = Some(match result {
@@ -1031,9 +1019,7 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
                 let (rect, _) = ui.allocate_exact_size(vec2(button, button), Sense::hover());
                 ui.put(
                     rect,
-                    egui::Spinner::new()
-                        .size(16.0)
-                        .color(ui_kit::TEXT_WEAK),
+                    egui::Spinner::new().size(16.0).color(ui_kit::TEXT_WEAK),
                 );
             } else if ui_kit::import_button(ui, app.word(MenuWord::ImportAction), !app.busy())
                 .clicked()

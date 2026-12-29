@@ -36,8 +36,7 @@ pub fn export(store: &Store, dest: &Path) -> Result<usize> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("无法创建 {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("无法创建 {}", parent.display()))?;
     }
     let tmp = partial_path(dest);
     let file = File::create(&tmp).with_context(|| format!("无法写入 {}", tmp.display()))?;
@@ -149,7 +148,11 @@ fn image_file_name(name: &str) -> Option<&str> {
         return None;
     }
     let base = Path::new(name).file_name()?.to_str()?;
-    if base == "." || base == ".." { None } else { Some(base) }
+    if base == "." || base == ".." {
+        None
+    } else {
+        Some(base)
+    }
 }
 
 fn partial_path(dest: &Path) -> PathBuf {
@@ -216,7 +219,9 @@ mod tests {
             .into_iter()
             .find(|item| item.image_file.is_some())
             .unwrap();
-        let (pixels, w, h) = dst.read_image(image.image_file.as_deref().unwrap()).unwrap();
+        let (pixels, w, h) = dst
+            .read_image(image.image_file.as_deref().unwrap())
+            .unwrap();
         assert_eq!((w, h), (1, 1));
         assert_eq!(&pixels[..4], &[9, 8, 7, 255]);
 

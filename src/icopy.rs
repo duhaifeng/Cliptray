@@ -1003,7 +1003,9 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.failures);
         assert_eq!(report.inserted, 1);
         let item = store.latest().unwrap().unwrap();
-        let (pixels, w, h) = store.read_image(item.image_file.as_deref().unwrap()).unwrap();
+        let (pixels, w, h) = store
+            .read_image(item.image_file.as_deref().unwrap())
+            .unwrap();
         assert_eq!((w, h), (1, 1));
         assert_eq!(&pixels[..4], &[4, 5, 6, 255]);
     }

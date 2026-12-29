@@ -406,7 +406,11 @@ pub fn pick_file(initial: Option<&Path>, message: &str) -> Option<super::PickedP
     pick_panel(initial, message, false)
 }
 
-fn pick_panel(initial: Option<&Path>, message: &str, directories: bool) -> Option<super::PickedPath> {
+fn pick_panel(
+    initial: Option<&Path>,
+    message: &str,
+    directories: bool,
+) -> Option<super::PickedPath> {
     use std::ffi::{CStr, CString, c_char};
     type ClassMsg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type WithStr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
@@ -715,10 +719,7 @@ unsafe fn show_about_panel() {
         if name.is_null() || version.is_null() {
             return;
         }
-        let keys = [
-            NSAboutPanelOptionApplicationName,
-            NSAboutPanelOptionVersion,
-        ];
+        let keys = [NSAboutPanelOptionApplicationName, NSAboutPanelOptionVersion];
         let objects = [name as *const c_void, version as *const c_void];
         let options = make_dict(
             dict_cls,
@@ -799,7 +800,11 @@ unsafe fn apply_application_icon(png: &[u8]) {
             );
         }
         // NSApp 已经 retain 了图标，这里放掉 alloc 得到的那一份。
-        set(image, sel_registerName(c"release".as_ptr()), std::ptr::null_mut());
+        set(
+            image,
+            sel_registerName(c"release".as_ptr()),
+            std::ptr::null_mut(),
+        );
     }
 }
 
@@ -915,7 +920,11 @@ pub fn yield_focus() {
         for sel in [c"keyWindow".as_ptr(), c"mainWindow".as_ptr()] {
             let window = shared(app, sel_registerName(sel));
             if !window.is_null() {
-                order_out(window, sel_registerName(c"orderOut:".as_ptr()), std::ptr::null_mut());
+                order_out(
+                    window,
+                    sel_registerName(c"orderOut:".as_ptr()),
+                    std::ptr::null_mut(),
+                );
             }
         }
         order_out(
@@ -993,7 +1002,10 @@ fn front_process() -> Option<FrontProcess> {
         if workspace.is_null() {
             return None;
         }
-        let app = msg(workspace, sel_registerName(c"frontmostApplication".as_ptr()));
+        let app = msg(
+            workspace,
+            sel_registerName(c"frontmostApplication".as_ptr()),
+        );
         if app.is_null() {
             return None;
         }
@@ -1003,7 +1015,10 @@ fn front_process() -> Option<FrontProcess> {
             return None;
         }
         let utf8: Utf8 = std::mem::transmute(objc_msgSend as *const ());
-        let bundle = objc_string(msg(app, sel_registerName(c"bundleIdentifier".as_ptr())), utf8);
+        let bundle = objc_string(
+            msg(app, sel_registerName(c"bundleIdentifier".as_ptr())),
+            utf8,
+        );
         let url = msg(app, sel_registerName(c"executableURL".as_ptr()));
         let path = if url.is_null() {
             None
@@ -1253,7 +1268,9 @@ pub fn send_key(spec: &HotkeySpec) -> Result<()> {
     let target = if saved > 0 {
         Some(saved)
     } else {
-        front_process().filter(|front| !front.ours).map(|front| front.pid)
+        front_process()
+            .filter(|front| !front.ours)
+            .map(|front| front.pid)
     };
     let Some(pid) = target else {
         anyhow::bail!("没有记下要粘贴进去的应用，内容已在剪切板中，可手动粘贴");

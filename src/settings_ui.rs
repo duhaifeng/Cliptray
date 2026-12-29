@@ -304,8 +304,7 @@ pub fn import_button(ui: &mut Ui, tip: &str, enabled: bool) -> Response {
     } else {
         CONTROL_BG
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
     let color = if enabled { TEXT } else { TEXT_WEAK };
     draw_import_icon(ui.painter(), rect.shrink(6.5), color);
     if enabled {

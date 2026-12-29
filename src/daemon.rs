@@ -306,7 +306,8 @@ fn run_inner(
                     }
                     Command::Reload => {
                         let before = core.cfg.clone();
-                        let text = reload(&mut core, paths, &host.tray_tx, cfg!(target_os = "linux"));
+                        let text =
+                            reload(&mut core, paths, &host.tray_tx, cfg!(target_os = "linux"));
                         // 面板进程读的是启动时的配置；配置变了就让它按新配置重启。
                         if core.cfg != before {
                             panel.restart(core.cfg.resident_panel);

@@ -371,11 +371,14 @@ impl Store {
         let mut images: Vec<String> = Vec::new();
         let mut removed = 0;
         {
-            let mut find = tx.prepare("select filepath from t_data where id = ? and pastetype = ?")?;
+            let mut find =
+                tx.prepare("select filepath from t_data where id = ? and pastetype = ?")?;
             let mut delete = tx.prepare("delete from t_data where id = ?")?;
             for id in ids {
                 let file: Option<Option<String>> = find
-                    .query_row(rusqlite::params![id, ItemKind::Image.as_i64()], |r| r.get(0))
+                    .query_row(rusqlite::params![id, ItemKind::Image.as_i64()], |r| {
+                        r.get(0)
+                    })
                     .optional()?;
                 images.extend(file.flatten());
                 removed += delete.execute([id])?;

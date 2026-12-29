@@ -217,10 +217,26 @@ mod tests {
         let (w, h, px) = app_icon_rgba();
         assert_eq!((w, h), (APP_ICON_SIZE, APP_ICON_SIZE));
         assert_eq!(app_px(&px, 0, 0)[3], 0, "四角透明，留给系统圆角遮罩");
-        assert_eq!(app_px(&px, 256, 262), [0x0f, 0x9d, 0x8a, 255], "板身内部是实心底色");
-        assert_eq!(app_px(&px, 180, 262), [0x0f, 0x9d, 0x8a, 255], "描边内侧也是底色");
-        assert_eq!(app_px(&px, 256, 237), [255, 255, 255, 255], "第一行字是白色");
-        assert_eq!(app_px(&px, 154, 262), [255, 255, 255, 255], "板身描边是白色");
+        assert_eq!(
+            app_px(&px, 256, 262),
+            [0x0f, 0x9d, 0x8a, 255],
+            "板身内部是实心底色"
+        );
+        assert_eq!(
+            app_px(&px, 180, 262),
+            [0x0f, 0x9d, 0x8a, 255],
+            "描边内侧也是底色"
+        );
+        assert_eq!(
+            app_px(&px, 256, 237),
+            [255, 255, 255, 255],
+            "第一行字是白色"
+        );
+        assert_eq!(
+            app_px(&px, 154, 262),
+            [255, 255, 255, 255],
+            "板身描边是白色"
+        );
         assert_eq!(app_px(&px, 256, 138), [255, 255, 255, 255], "夹子是白色");
     }
 }
