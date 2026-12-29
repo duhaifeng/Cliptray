@@ -84,11 +84,17 @@ impl SystemClipboard {
     }
 }
 
+/// arboard 在 X11 上发现返回的数据类型与请求不符时给出的说明，它没有单独的错误类型。
+const WRONG_TYPE: &str = "incorrect type received from clipboard";
+
 fn available<T>(r: Result<T, arboard::Error>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         // 该格式当前没有内容是常态，不是错误。
         Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        // xclip 这类程序不管请求什么格式都返回同一份数据，等于没有这种格式，接着试下一种。
+        Err(arboard::Error::ConversionFailure) => Ok(None),
+        Err(arboard::Error::Unknown { description }) if description == WRONG_TYPE => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -174,5 +180,31 @@ pub mod testing {
             self.content = Some(content.clone());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_answering_with_another_format_counts_as_unavailable() {
+        let wrong_type = arboard::Error::Unknown {
+            description: WRONG_TYPE.into(),
+        };
+        assert_eq!(available::<()>(Err(wrong_type)).unwrap(), None);
+        assert_eq!(
+            available::<()>(Err(arboard::Error::ConversionFailure)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn transient_read_errors_still_propagate() {
+        assert!(available::<()>(Err(arboard::Error::ClipboardOccupied)).is_err());
+        let other = arboard::Error::Unknown {
+            description: "connection lost".into(),
+        };
+        assert!(available::<()>(Err(other)).is_err());
     }
 }
