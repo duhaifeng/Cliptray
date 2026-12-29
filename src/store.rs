@@ -16,6 +16,79 @@ use crate::model::{Item, ItemKind, Tag, digest_parts};
 
 pub const IMAGE_DIR: &str = "tempFiles";
 pub const DB_FILE: &str = "data.sqlite";
+/// 迁移旧表结构前留下的整库备份。
+const BACKUP_FILE: &str = "data.sqlite.bak";
+
+/// 文本列必须声明为 `text`：`string` 是数值亲和，`007123` 会被存成 `7123`，搜索就找不到。
+const COLUMNS: &str = "(
+    id integer primary key autoincrement,
+    pastetype integer,
+    sourcetype text,
+    text text,
+    filepath text,
+    createtime double,
+    data blob,
+    favorite integer,
+    digest text
+)";
+
+fn has_numeric_text_column(conn: &Connection) -> Result<bool> {
+    let decl: String = conn.query_row(
+        "select type from pragma_table_info('t_data') where name = 'text'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(!decl.eq_ignore_ascii_case("text"))
+}
+
+/// 把旧库的文本列改成 `text`，并从 `data` 里的原文恢复。先整库备份，迁移本身在一个事务里。
+fn migrate_text_columns(conn: &mut Connection, backup: &Path) -> Result<()> {
+    if !backup.exists() {
+        let tmp = backup.with_extension(format!("bak-{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        conn.execute("vacuum into ?", [tmp.to_string_lossy()])
+            .context("备份 data.sqlite 失败")?;
+        // 另一个进程先备份好了就留它那份，不能用迁移后的库盖掉。
+        if fs::hard_link(&tmp, backup).is_err() && !backup.exists() {
+            fs::rename(&tmp, backup)?;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // 守护进程和面板可能同时打开，拿到写锁后再确认一次。
+    if !has_numeric_text_column(&tx)? {
+        return Ok(());
+    }
+    tx.execute_batch(&format!(
+        "create table t_data_new {COLUMNS};
+         insert into t_data_new
+           select id, pastetype, sourcetype, text, filepath, createtime, data, favorite, digest
+           from t_data;
+         delete from sqlite_sequence where name = 't_data_new';
+         insert into sqlite_sequence (name, seq)
+           select 't_data_new', seq from sqlite_sequence where name = 't_data';
+         drop table t_data;
+         alter table t_data_new rename to t_data;"
+    ))?;
+    {
+        let mut rows = tx.prepare("select id, createtime, favorite, data from t_data")?;
+        let mut fix =
+            tx.prepare("update t_data set sourcetype = ?, text = ?, filepath = ? where id = ?")?;
+        for row in rows.query_map([], row_to_item)? {
+            // 损坏的行保留原来的列值。
+            if let Ok(Ok(item)) = row {
+                fix.execute(rusqlite::params![
+                    item.source_app.as_deref().unwrap_or_default(),
+                    item.text.as_deref().unwrap_or_default(),
+                    item.filepath_column(),
+                    item.id,
+                ])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 pub fn now_secs() -> f64 {
     SystemTime::now()
@@ -70,22 +143,11 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root.join(IMAGE_DIR))
             .with_context(|| format!("创建数据目录失败: {}", root.display()))?;
-        let conn = Connection::open(root.join(DB_FILE)).context("打开 data.sqlite 失败")?;
+        let mut conn = Connection::open(root.join(DB_FILE)).context("打开 data.sqlite 失败")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // 守护进程与选择面板进程会同时访问，WAL 让读写互不阻塞。
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(
-            "create table if not exists t_data (
-                id integer primary key autoincrement,
-                pastetype integer,
-                sourcetype string,
-                text string,
-                filepath string,
-                createtime double,
-                data blob,
-                favorite integer
-            );",
-        )?;
+        conn.execute_batch(&format!("create table if not exists t_data {COLUMNS}"))?;
         let has_digest = conn
             .prepare("pragma table_info(t_data)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -94,6 +156,10 @@ impl Store {
             .any(|c| c == "digest");
         if !has_digest {
             conn.execute("alter table t_data add column digest text", [])?;
+        }
+        if has_numeric_text_column(&conn)? {
+            migrate_text_columns(&mut conn, &root.join(BACKUP_FILE))
+                .context("迁移 data.sqlite 失败")?;
         }
         conn.execute_batch(
             "create index if not exists idx_t_data_createtime on t_data (createtime);
@@ -182,9 +248,9 @@ impl Store {
 
     /// 全部历史，按 `id` 从小到大。导出用。
     pub fn all_items(&self) -> Result<Vec<Item>> {
-        let mut stmt = self.conn.prepare(
-            "select id, createtime, favorite, data from t_data order by id asc",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("select id, createtime, favorite, data from t_data order by id asc")?;
         let rows = stmt.query_map([], row_to_item)?;
         let mut out = Vec::new();
         for r in rows {
@@ -603,6 +669,82 @@ mod tests {
         let got = s.query(&q).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].text.as_deref(), Some("100% sure"));
+    }
+
+    fn hits(s: &Store, word: &str) -> usize {
+        s.query(&Query {
+            text: Some(word.into()),
+            ..Query::default()
+        })
+        .unwrap()
+        .len()
+    }
+
+    #[test]
+    fn search_finds_numeric_looking_text() {
+        let (_d, mut s) = store();
+        for word in ["007123", "1.50", "+8613800138000", "12345678901234567890"] {
+            s.insert(&text(word, 1.0)).unwrap();
+            assert_eq!(hits(&s, word), 1, "{word}");
+        }
+    }
+
+    #[test]
+    fn opening_an_old_database_backs_it_up_and_restores_numeric_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = text("007123", 5.0);
+        {
+            let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "create table t_data (
+                    id integer primary key autoincrement,
+                    pastetype integer, sourcetype string, text string, filepath string,
+                    createtime double, data blob, favorite integer, digest text
+                );
+                create index idx_t_data_createtime on t_data (createtime);
+                create index idx_t_data_digest on t_data (digest);",
+            )
+            .unwrap();
+            conn.execute(
+                "insert into t_data values (3, 0, 'app', '007123', '', 9.0, ?, 1, ?)",
+                rusqlite::params![serde_json::to_vec(&item).unwrap(), item.digest],
+            )
+            .unwrap();
+            // 删掉的最大 id 不能在迁移后被重新分配。
+            conn.execute(
+                "insert into t_data (id, pastetype, createtime, data, favorite) values (8, 0, 1.0, x'00', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute("delete from t_data where id = 8", []).unwrap();
+        }
+
+        let mut s = Store::open(dir.path()).unwrap();
+        assert_eq!(hits(&s, "007123"), 1);
+        let got = s.get(3).unwrap().unwrap();
+        assert!(got.favorite);
+        assert_eq!(got.created_at, 9.0);
+        assert_eq!(s.insert(&text("next", 10.0)).unwrap().id(), 9);
+        let indexes: i64 = s
+            .conn
+            .query_row(
+                "select count(*) from sqlite_master where type = 'index' and tbl_name = 't_data'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+
+        let backup = dir.path().join(BACKUP_FILE);
+        let old = Connection::open(&backup).unwrap();
+        let n: i64 = old
+            .query_row("select count(*) from t_data", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop((old, s));
+        fs::remove_file(&backup).unwrap();
+        Store::open(dir.path()).unwrap();
+        assert!(!backup.exists(), "迁移只做一次");
     }
 
     #[test]

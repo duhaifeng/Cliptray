@@ -107,9 +107,19 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse_from(launch_args());
+    dispatch(Cli::parse_from(launch_args()))
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     let probe = Config::default();
     let config_path = Paths::resolve(&probe, cli.config.as_deref())?.config_file;
+    // 配置写坏时也要能找到并重置它。
+    if let Cmd::Config {
+        action: action @ (ConfigCmd::Path | ConfigCmd::Init { .. }),
+    } = cli.command
+    {
+        return config_cmd(action, &config_path, &probe);
+    }
     let cfg = Config::load(&config_path)?;
     let paths = Paths::resolve(&cfg, cli.config.as_deref())?;
 
@@ -303,20 +313,12 @@ fn doctor(cfg: &Config, paths: &Paths, config_path: &std::path::Path) -> Result<
     println!("数据目录   {}", paths.data_dir.display());
     let session = platform::session();
     println!("会话类型   {session:?}");
+    let gnome = platform::is_gnome_wayland();
+    let (hotkey_ok, hotkey_hint) = hotkey_check(session, gnome);
     println!(
-        "[{}] 热键 {} 的内置抓取：{}",
-        ok(matches!(
-            session,
-            platform::Session::X11 | platform::Session::Macos
-        )),
-        cfg.hotkey,
-        match session {
-            platform::Session::X11 => "X11 下由 Cliptray 直接抓取",
-            platform::Session::Macos => "macOS 使用 Carbon 全局热键",
-            platform::Session::Wayland =>
-                "Wayland 不允许；请在桌面环境里把快捷键绑定到 `cliptray toggle`",
-            platform::Session::Unknown => "未检测到图形会话（DISPLAY / WAYLAND_DISPLAY 均未设置）",
-        }
+        "[{}] 热键 {} 的内置抓取：{hotkey_hint}",
+        ok(hotkey_ok),
+        cfg.hotkey
     );
     let clip = cliptray::clipboard::SystemClipboard::new();
     println!(
@@ -324,31 +326,13 @@ fn doctor(cfg: &Config, paths: &Paths, config_path: &std::path::Path) -> Result<
         ok(clip.is_ok()),
         clip.err().map(|e| format!("：{e}")).unwrap_or_default()
     );
-    let paste_hint = match session {
-        platform::Session::Wayland => {
-            let has = std::process::Command::new("wtype")
-                .arg("--help")
-                .output()
-                .is_ok();
-            (
-                has,
-                if has {
-                    "wtype 可用"
-                } else {
-                    "未安装 wtype，Wayland 下无法自动粘贴（仍可只拷贝）"
-                },
-            )
-        }
-        platform::Session::X11 => (true, "X11 使用 XTest 模拟按键"),
-        platform::Session::Macos if platform::accessibility_trusted() => {
-            (true, "macOS 使用 CGEvent 发送粘贴键")
-        }
-        platform::Session::Macos => (
-            false,
-            "需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许启动守护进程的程序（终端 / Cursor / Cliptray.app）",
-        ),
-        platform::Session::Unknown => (false, "未检测到图形会话，无法自动粘贴"),
-    };
+    let has_wtype = session == platform::Session::Wayland
+        && !gnome
+        && std::process::Command::new("wtype")
+            .arg("--help")
+            .output()
+            .is_ok();
+    let paste_hint = paste_check(session, gnome, has_wtype);
     println!("[{}] 自动粘贴：{}", ok(paste_hint.0), paste_hint.1);
     let font = picker_font();
     println!(
@@ -374,6 +358,42 @@ fn doctor(cfg: &Config, paths: &Paths, config_path: &std::path::Path) -> Result<
     Ok(())
 }
 
+fn hotkey_check(session: platform::Session, gnome: bool) -> (bool, &'static str) {
+    match session {
+        platform::Session::Wayland if gnome => (
+            true,
+            "GNOME 使用 Cliptray 自带的 Shell 扩展（首次安装后需重新登录）",
+        ),
+        platform::Session::X11 => (true, "X11 下由 Cliptray 直接抓取"),
+        platform::Session::Macos => (true, "macOS 使用 Carbon 全局热键"),
+        platform::Session::Wayland => (
+            false,
+            "Wayland 不允许；请在桌面环境里把快捷键绑定到 `cliptray toggle`",
+        ),
+        platform::Session::Unknown => (
+            false,
+            "未检测到图形会话（DISPLAY / WAYLAND_DISPLAY 均未设置）",
+        ),
+    }
+}
+
+fn paste_check(session: platform::Session, gnome: bool, has_wtype: bool) -> (bool, &'static str) {
+    match session {
+        platform::Session::Wayland if gnome => (true, "GNOME 使用 Mutter RemoteDesktop 模拟按键"),
+        platform::Session::Wayland if has_wtype => (true, "wtype 可用"),
+        platform::Session::Wayland => (false, "未安装 wtype，Wayland 下无法自动粘贴（仍可只拷贝）"),
+        platform::Session::X11 => (true, "X11 使用 XTest 模拟按键"),
+        platform::Session::Macos if platform::accessibility_trusted() => {
+            (true, "macOS 使用 CGEvent 发送粘贴键")
+        }
+        platform::Session::Macos => (
+            false,
+            "需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许启动守护进程的程序（终端 / Cursor / Cliptray.app）",
+        ),
+        platform::Session::Unknown => (false, "未检测到图形会话，无法自动粘贴"),
+    }
+}
+
 fn picker_font() -> Option<String> {
     picker::find_cjk_font().map(|f| f.path.display().to_string())
 }
@@ -381,6 +401,31 @@ fn picker_font() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_path_and_init_work_when_the_config_is_broken() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        std::fs::write(&path, "poll_interval_ms = 5").unwrap();
+        let cli = |args: &[&str]| {
+            let mut all = vec!["cliptray", "--config", path.to_str().unwrap(), "config"];
+            all.extend(args);
+            dispatch(Cli::parse_from(all))
+        };
+        cli(&["path"]).unwrap();
+        cli(&["init", "--force"]).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn doctor_knows_the_gnome_wayland_backends() {
+        let wayland = platform::Session::Wayland;
+        assert!(hotkey_check(wayland, true).0);
+        assert!(paste_check(wayland, true, false).0);
+        assert!(!hotkey_check(wayland, false).0);
+        assert!(!paste_check(wayland, false, false).0);
+        assert!(paste_check(wayland, false, true).0);
+    }
 
     #[test]
     fn app_bundle_executable_lives_under_contents_macos() {

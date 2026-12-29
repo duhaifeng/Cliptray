@@ -119,9 +119,9 @@ impl<B: ClipboardBackend> Core<B> {
             &self.cfg,
             item_to_content(&item, &self.store, pick.plain, pick.transform)?,
         );
-        // 先登记再写入：写入后的第一次轮询要认出它是自己的内容。
-        self.monitor.note_self_write(&content);
         self.backend.write(&content).context("写入剪切板失败")?;
+        // 监控和写入在同一个线程上，写完再登记即可。
+        self.monitor.note_self_write(&mut self.backend, &content);
         self.store.touch(item.id, now)?;
         if pick.action == Action::Paste {
             std::thread::sleep(Duration::from_millis(self.cfg.paste_delay_ms));
@@ -298,7 +298,7 @@ fn run_inner(
                     }
                     Command::Reload => {
                         let before = core.cfg.clone();
-                        let text = reload(&mut core, paths, &tray_tx);
+                        let text = reload(&mut core, paths, &tray_tx, cfg!(target_os = "linux"));
                         // 面板进程读的是启动时的配置；配置变了就让它按新配置重启。
                         if core.cfg != before {
                             panel.restart(core.cfg.resident_panel);
@@ -668,16 +668,20 @@ fn close_settings(slot: &mut Option<SettingsProc>) {
     }
 }
 
+/// `live_hotkey` 为假时（macOS）新热键留在配置文件里，下次启动生效；这次运行仍用旧的。
 fn reload(
     core: &mut Core<impl ClipboardBackend>,
     paths: &Paths,
     tray_tx: &Sender<TrayControl>,
+    live_hotkey: bool,
 ) -> String {
     match Config::load(&paths.config_file) {
         Ok(mut new) => {
             // 热键有变就当场换。新热键注册不上时留着旧的，并把原因回复给设置窗口。
             let mut reply = "ok".to_owned();
-            if new.hotkey != core.cfg.hotkey {
+            if !live_hotkey {
+                new.hotkey = core.cfg.hotkey.clone();
+            } else if new.hotkey != core.cfg.hotkey {
                 let rebound = new
                     .hotkey_spec()
                     .and_then(|spec| platform::rebind_hotkey(&spec));
@@ -882,6 +886,79 @@ mod tests {
     }
 
     #[test]
+    fn copying_picked_content_again_later_moves_it_to_top() {
+        let (_d, mut c) = core(Rc::new(RefCell::new(Vec::new())));
+        let a = c
+            .store
+            .insert(&Item::text("a".into(), None, None, 1.0))
+            .unwrap()
+            .id();
+        let pick = Pick {
+            id: a,
+            action: Action::Copy,
+            plain: false,
+            transform: Transform::None,
+        };
+        c.apply_pick(&pick, 2.0).unwrap();
+        c.tick(3.0);
+        for (text, now) in [("b", 4.0), ("a", 5.0)] {
+            c.backend.content = Some(ClipContent::Text {
+                text: text.into(),
+                html: None,
+            });
+            c.tick(now);
+        }
+        assert_eq!(c.store.latest().unwrap().unwrap().id, a);
+    }
+
+    /// 像 macOS 上的 arboard 一样，写入时给 HTML 包一层外壳。
+    #[derive(Default)]
+    struct WrappingClipboard(MemoryClipboard);
+
+    impl ClipboardBackend for WrappingClipboard {
+        fn read(&mut self) -> Result<ClipContent> {
+            self.0.read()
+        }
+
+        fn write(&mut self, content: &ClipContent) -> Result<()> {
+            let mut content = content.clone();
+            if let ClipContent::Text {
+                html: Some(html), ..
+            } = &mut content
+            {
+                *html = format!("<html><body>{html}</body></html>");
+            }
+            self.0.write(&content)
+        }
+    }
+
+    #[test]
+    fn content_rewritten_by_the_system_clipboard_is_not_recorded_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Core::new(
+            Config::default(),
+            Store::open(d.path()).unwrap(),
+            WrappingClipboard::default(),
+            Box::new(NoActiveApp),
+            Box::new(|_| Ok(())),
+        );
+        let id = c
+            .store
+            .insert(&Item::text("a".into(), Some("<b>a</b>".into()), None, 1.0))
+            .unwrap()
+            .id();
+        let pick = Pick {
+            id,
+            action: Action::Copy,
+            plain: false,
+            transform: Transform::None,
+        };
+        c.apply_pick(&pick, 2.0).unwrap();
+        c.tick(3.0);
+        assert_eq!(c.store.count().unwrap(), 1);
+    }
+
+    #[test]
     fn plain_pick_drops_html() {
         let log = Rc::new(RefCell::new(Vec::new()));
         let (_d, mut c) = core(log);
@@ -993,6 +1070,28 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("no xtest"));
         assert!(c.backend.content.is_some());
+    }
+
+    #[test]
+    fn hotkey_change_that_needs_a_restart_is_accepted_and_keeps_the_old_one_running() {
+        let (d, mut c) = core(Rc::new(RefCell::new(Vec::new())));
+        let paths = Paths {
+            config_file: d.path().join("config.toml"),
+            data_dir: d.path().to_owned(),
+            socket: d.path().join("s.sock"),
+        };
+        let old = c.cfg.hotkey.clone();
+        let new = Config {
+            hotkey: "ctrl+alt+k".into(),
+            history_days: 7,
+            ..c.cfg.clone()
+        };
+        new.save(&paths.config_file).unwrap();
+        let (tx, _rx) = channel();
+
+        assert_eq!(reload(&mut c, &paths, &tx, false), "ok");
+        assert_eq!(c.cfg.hotkey, old);
+        assert_eq!(c.cfg.history_days, 7, "其余配置照常生效");
     }
 
     #[test]

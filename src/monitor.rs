@@ -36,8 +36,6 @@ pub enum SkipReason {
     Blank,
     TooLarge,
     Blacklisted,
-    /// 内容是本程序刚写入的，不再作为新历史记录。
-    SelfWritten,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,7 +49,6 @@ pub enum Captured {
 #[derive(Default)]
 pub struct Monitor {
     last_digest: Option<String>,
-    self_written: Option<String>,
 }
 
 impl Monitor {
@@ -66,9 +63,14 @@ impl Monitor {
         }
     }
 
-    /// 记录“这是我们自己写入的内容”，下一次轮询看到它时跳过。
-    pub fn note_self_write(&mut self, content: &ClipContent) {
-        self.self_written = content.digest();
+    /// 自己写入剪切板之后调用，把当前内容当作已处理。
+    /// 以读回的内容为准：系统剪切板可能改写它（macOS 上 arboard 会给 HTML 包一层外壳）。
+    pub fn note_self_write(&mut self, backend: &mut impl ClipboardBackend, written: &ClipContent) {
+        self.last_digest = backend
+            .read()
+            .ok()
+            .and_then(|c| c.digest())
+            .or_else(|| written.digest());
     }
 
     pub fn poll(
@@ -89,11 +91,8 @@ impl Monitor {
             return Ok(Captured::Nothing);
         }
         // 先记下摘要：被跳过的内容也不应在每个轮询周期被重新评估。
-        self.last_digest = Some(digest.clone());
+        let previous = self.last_digest.replace(digest);
 
-        if self.self_written.as_deref() == Some(digest.as_str()) {
-            return Ok(Captured::Skipped(SkipReason::SelfWritten));
-        }
         if let ClipContent::Text { text, .. } = &content {
             if text.trim().is_empty() {
                 return Ok(Captured::Skipped(SkipReason::Blank));
@@ -107,27 +106,34 @@ impl Monitor {
             return Ok(Captured::Skipped(SkipReason::Blacklisted));
         }
 
-        let item = match content {
-            ClipContent::Empty => return Ok(Captured::Nothing),
-            ClipContent::Text { text, html } => Item::text(text, html, source, now),
-            ClipContent::Files(paths) => {
-                let is_dir = paths.len() == 1 && paths[0].is_dir();
-                let strs = paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                Item::files(strs, is_dir, source, now)
-            }
-            ClipContent::Image {
-                rgba,
-                width,
-                height,
-            } => {
-                let (file, digest) = store.save_png(&rgba, width, height)?;
-                Item::image(file, (width, height), digest, source, now)
-            }
-        };
-        Ok(Captured::Stored(store.insert(&item)?))
+        let stored = (|| {
+            let item = match content {
+                ClipContent::Empty => return Ok(Captured::Nothing),
+                ClipContent::Text { text, html } => Item::text(text, html, source, now),
+                ClipContent::Files(paths) => {
+                    let is_dir = paths.len() == 1 && paths[0].is_dir();
+                    let strs = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    Item::files(strs, is_dir, source, now)
+                }
+                ClipContent::Image {
+                    rgba,
+                    width,
+                    height,
+                } => {
+                    let (file, digest) = store.save_png(&rgba, width, height)?;
+                    Item::image(file, (width, height), digest, source, now)
+                }
+            };
+            Ok(Captured::Stored(store.insert(&item)?))
+        })();
+        // 入库失败（磁盘满、数据库忙）时退回上一个摘要，下个周期重试。
+        if stored.is_err() {
+            self.last_digest = previous;
+        }
+        stored
     }
 }
 
@@ -305,13 +311,36 @@ mod tests {
         let (_d, mut s, mut cb, mut m, cfg) = setup();
         let c = text("pasted by us");
         cb.write(&c).unwrap();
-        m.note_self_write(&c);
+        m.note_self_write(&mut cb, &c);
         assert_eq!(
             m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 1.0)
                 .unwrap(),
-            Captured::Skipped(SkipReason::SelfWritten)
+            Captured::Nothing
         );
         assert_eq!(s.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_store_is_retried_on_the_next_poll() {
+        let (d, mut s, mut cb, mut m, cfg) = setup();
+        cb.content = Some(ClipContent::Image {
+            rgba: vec![1; 4 * 4 * 4],
+            width: 4,
+            height: 4,
+        });
+        let images = d.path().join(crate::store::IMAGE_DIR);
+        std::fs::remove_dir(&images).unwrap();
+        assert!(
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 1.0)
+                .is_err()
+        );
+        std::fs::create_dir(&images).unwrap();
+        assert!(matches!(
+            m.poll(&mut cb, &mut NoActiveApp, &mut s, &cfg, 2.0)
+                .unwrap(),
+            Captured::Stored(InsertOutcome::Inserted(_))
+        ));
+        assert_eq!(s.count().unwrap(), 1);
     }
 
     #[test]
