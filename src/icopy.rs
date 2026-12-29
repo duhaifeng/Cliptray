@@ -15,15 +15,7 @@ use plist::{Dictionary, Value};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::model::{Item, strip_style_marks};
-use crate::store::{IMAGE_DIR, Store};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportReport {
-    pub inserted: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub failures: Vec<String>,
-}
+use crate::store::{IMAGE_DIR, ImportReport, Store};
 
 /// 本机 Mac App Store 版 iCopy 的数据目录。没有 `data.sqlite` 时返回 `None`。
 pub fn default_documents_dir() -> Option<PathBuf> {
@@ -63,21 +55,13 @@ pub fn import(store: &mut Store, source: &Path) -> Result<ImportReport> {
          from t_data order by createtime asc, id asc",
     )?;
     let rows = stmt.query_map([], RawRow::from_sql)?;
-    let mut report = ImportReport {
-        inserted: 0,
-        skipped: 0,
-        failed: 0,
-        failures: Vec::new(),
-    };
+    let mut report = ImportReport::default();
     for row in rows {
         // 某一行类型异常不应让已经读到的历史全部作废。
         let row = match row {
             Ok(row) => row,
             Err(e) => {
-                report.failed += 1;
-                if report.failures.len() < 8 {
-                    report.failures.push(format!("读取失败: {e}"));
-                }
+                report.fail(format!("读取失败: {e}"));
                 continue;
             }
         };
@@ -89,12 +73,7 @@ pub fn import(store: &mut Store, source: &Path) -> Result<ImportReport> {
                     report.skipped += 1;
                 }
             }
-            Err(e) => {
-                report.failed += 1;
-                if report.failures.len() < 8 {
-                    report.failures.push(format!("#{} {e}", row.id));
-                }
-            }
+            Err(e) => report.fail(format!("#{} {e}", row.id)),
         }
     }
     Ok(report)

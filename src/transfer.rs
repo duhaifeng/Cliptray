@@ -14,18 +14,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::model::Item;
-use crate::store::{IMAGE_DIR, Store};
+use crate::store::{IMAGE_DIR, ImportReport, Store};
 
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "cliptray.json";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Report {
-    pub inserted: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub failures: Vec<String>,
-}
 
 #[derive(Serialize, Deserialize)]
 struct ArchiveFile {
@@ -89,7 +81,7 @@ pub fn export(store: &Store, dest: &Path) -> Result<usize> {
 }
 
 /// 从导出的压缩包导入。同一条（相同摘要，或相同且仍空着的 `id`）不会再次插入。
-pub fn import(store: &mut Store, src: &Path) -> Result<Report> {
+pub fn import(store: &mut Store, src: &Path) -> Result<ImportReport> {
     let file = File::open(src).with_context(|| format!("无法读取 {}", src.display()))?;
     let mut archive = ZipArchive::new(file)
         .with_context(|| format!("这不是 Cliptray 的数据压缩包: {}", src.display()))?;
@@ -104,22 +96,12 @@ pub fn import(store: &mut Store, src: &Path) -> Result<Report> {
     if doc.format != FORMAT {
         bail!("不认识的数据格式 {}", doc.format);
     }
-    let mut report = Report {
-        inserted: 0,
-        skipped: 0,
-        failed: 0,
-        failures: Vec::new(),
-    };
+    let mut report = ImportReport::default();
     for item in doc.items {
         match import_one(store, &mut archive, &item) {
             Ok(true) => report.inserted += 1,
             Ok(false) => report.skipped += 1,
-            Err(e) => {
-                report.failed += 1;
-                if report.failures.len() < 8 {
-                    report.failures.push(format!("#{} {e}", item.id));
-                }
-            }
+            Err(e) => report.fail(format!("#{} {e}", item.id)),
         }
     }
     Ok(report)

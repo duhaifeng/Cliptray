@@ -22,7 +22,7 @@ use crate::ipc::{self, Command};
 use crate::model::Tag;
 use crate::picker;
 use crate::settings_ui::{self as ui_kit, Glyph, Recorded};
-use crate::store::Store;
+use crate::store::{ImportReport, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -228,10 +228,10 @@ struct SettingsApp {
     #[cfg(target_os = "macos")]
     import_path: String,
     #[cfg(target_os = "macos")]
-    import_note: Option<ImportNote>,
+    import_note: Option<Note>,
     /// 后台导入。界面线程只收结果，避免大图历史卡住设置窗口。
     #[cfg(target_os = "macos")]
-    import_job: Option<Receiver<std::result::Result<crate::icopy::ImportReport, ImportFail>>>,
+    import_job: Option<Receiver<std::result::Result<ImportReport, ImportFail>>>,
     /// 这次导入用的路径。权限被拒绝时，文件面板要指回这里。
     #[cfg(target_os = "macos")]
     import_source: Option<PathBuf>,
@@ -243,27 +243,19 @@ struct SettingsApp {
     import_access: Option<crate::platform::PickedPath>,
     /// Cliptray 自己的数据文件。留空时点导出/导入会弹出系统文件面板。
     transfer_path: String,
-    transfer_note: Option<TransferNote>,
+    transfer_note: Option<Note>,
     transfer_job: Option<Receiver<std::result::Result<TransferDone, String>>>,
     /// 保存或打开面板给出的权限，要留到后台读写结束。
     transfer_access: Option<crate::platform::PickedPath>,
     transfer_exporting: bool,
 }
 
-enum TransferNote {
-    Ok(String),
-    Err(String),
-}
+/// 操作结束后显示的一段话：`Ok` 是结果，`Err` 用错误色显示。
+type Note = std::result::Result<String, String>;
 
 enum TransferDone {
     Exported(usize),
-    Imported(crate::transfer::Report),
-}
-
-#[cfg(target_os = "macos")]
-enum ImportNote {
-    Ok(String),
-    Err(String),
+    Imported(ImportReport),
 }
 
 #[cfg(target_os = "macos")]
@@ -277,7 +269,7 @@ enum ImportFail {
 fn import_at(
     data_dir: &std::path::Path,
     source: &std::path::Path,
-) -> Result<crate::icopy::ImportReport> {
+) -> Result<ImportReport> {
     let mut store = Store::open(data_dir)?;
     crate::icopy::import(&mut store, source)
 }
@@ -356,7 +348,7 @@ impl SettingsApp {
             Some(PathBuf::from(raw))
         };
         let Some(source) = source else {
-            self.import_note = Some(ImportNote::Err(
+            self.import_note = Some(Err(
                 self.word(MenuWord::ImportNotFound).to_owned(),
             ));
             return;
@@ -383,7 +375,7 @@ impl SettingsApp {
                 let _ = tx.send(result);
             });
         if let Err(e) = spawned {
-            self.import_note = Some(ImportNote::Err(format!("{e:#}")));
+            self.import_note = Some(Err(format!("{e:#}")));
             return;
         }
         self.import_source = Some(source);
@@ -415,18 +407,18 @@ impl SettingsApp {
         // 工作线程已经读完，可以结束上一次点选的作用域。
         self.import_access = None;
         let Some(result) = ready else {
-            self.import_note = Some(ImportNote::Err(
+            self.import_note = Some(Err(
                 self.word(MenuWord::ImportInterrupted).to_owned(),
             ));
             return;
         };
         match result {
             Ok(report) => {
-                self.import_note = Some(ImportNote::Ok(self.lang_summary(report)));
+                self.import_note = Some(Ok(self.summarize(&report)));
             }
             Err(ImportFail::NeedPick) => {
                 if after_pick {
-                    self.import_note = Some(ImportNote::Err(
+                    self.import_note = Some(Err(
                         self.word(MenuWord::ImportDenied).to_owned(),
                     ));
                 } else if let Some(source) = source {
@@ -434,19 +426,9 @@ impl SettingsApp {
                 }
             }
             Err(ImportFail::Message(msg)) => {
-                self.import_note = Some(ImportNote::Err(msg));
+                self.import_note = Some(Err(msg));
             }
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn lang_summary(&self, report: crate::icopy::ImportReport) -> String {
-        self.summarize(
-            report.inserted,
-            report.skipped,
-            report.failed,
-            &report.failures,
-        )
     }
 
     /// 直接读被系统拦住时，让用户在打开面板里点一次。点选会把读权限交给这个进程。
@@ -456,7 +438,7 @@ impl SettingsApp {
         let Some(picked) =
             crate::platform::pick_existing(Some(source), self.word(MenuWord::ImportPick))
         else {
-            self.import_note = Some(ImportNote::Err(
+            self.import_note = Some(Err(
                 self.word(MenuWord::ImportDenied).to_owned(),
             ));
             return;
@@ -516,7 +498,7 @@ impl SettingsApp {
             }
             crate::platform::FilePick::Cancelled => None,
             crate::platform::FilePick::Unavailable => {
-                self.transfer_note = Some(TransferNote::Err(
+                self.transfer_note = Some(Err(
                     self.word(MenuWord::TransferNeedPath).to_owned(),
                 ));
                 None
@@ -550,7 +532,7 @@ impl SettingsApp {
             });
         if let Err(e) = spawned {
             self.transfer_access = None;
-            self.transfer_note = Some(TransferNote::Err(format!("{e:#}")));
+            self.transfer_note = Some(Err(format!("{e:#}")));
             return;
         }
         self.transfer_path = path.display().to_string();
@@ -578,7 +560,7 @@ impl SettingsApp {
         // 后台已经读写完，可以结束文件面板给的作用域。
         self.transfer_access = None;
         let Some(result) = ready else {
-            self.transfer_note = Some(TransferNote::Err(
+            self.transfer_note = Some(Err(
                 self.word(MenuWord::ImportInterrupted).to_owned(),
             ));
             return;
@@ -590,23 +572,20 @@ impl SettingsApp {
                     text.push('\n');
                     text.push_str(&self.transfer_path);
                 }
-                TransferNote::Ok(text)
+                Ok(text)
             }
-            Ok(TransferDone::Imported(report)) => TransferNote::Ok(self.summarize(
-                report.inserted,
-                report.skipped,
-                report.failed,
-                &report.failures,
-            )),
-            Err(msg) => TransferNote::Err(msg),
+            Ok(TransferDone::Imported(report)) => Ok(self.summarize(&report)),
+            Err(msg) => Err(msg),
         });
     }
 
-    fn summarize(&self, inserted: usize, skipped: usize, failed: usize, failures: &[String]) -> String {
-        let mut text = self.lang.import_summary(inserted, skipped, failed);
-        if !failures.is_empty() {
+    fn summarize(&self, report: &ImportReport) -> String {
+        let mut text = self
+            .lang
+            .import_summary(report.inserted, report.skipped, report.failed);
+        if !report.failures.is_empty() {
             text.push('\n');
-            text.push_str(&failures.join("\n"));
+            text.push_str(&report.failures.join("\n"));
         }
         text
     }
@@ -1018,8 +997,8 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
         }
         if let Some(note) = &app.transfer_note {
             let (text, color) = match note {
-                TransferNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
-                TransferNote::Err(text) => (text.as_str(), ui_kit::ERROR),
+                Ok(text) => (text.as_str(), ui_kit::TEXT),
+                Err(text) => (text.as_str(), ui_kit::ERROR),
             };
             copyable(ui, text, color);
         }
@@ -1067,8 +1046,8 @@ fn clipboard_page(app: &mut SettingsApp, ui: &mut egui::Ui) {
         }
         if let Some(note) = &app.import_note {
             let (text, color) = match note {
-                ImportNote::Ok(text) => (text.as_str(), ui_kit::TEXT),
-                ImportNote::Err(text) => (text.as_str(), ui_kit::ERROR),
+                Ok(text) => (text.as_str(), ui_kit::TEXT),
+                Err(text) => (text.as_str(), ui_kit::ERROR),
             };
             copyable(ui, text, color);
         }

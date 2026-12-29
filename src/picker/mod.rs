@@ -29,13 +29,9 @@ use self::state::PickerState;
 
 pub use self::fonts::{find_cjk_font, install_system_fonts};
 
-/// 面板外框（逻辑点）：贴屏幕底边、与屏幕同宽。
-pub fn board_frame(screen: (f32, f32)) -> (egui::Pos2, egui::Vec2) {
-    board_frame_inset(screen, (0.0, 0.0, 0.0))
-}
-
-/// 和 [`board_frame`] 一样，但避开左、右、下三边被 Dock 占掉的位置，免得第一张卡片被盖住。
-pub fn board_frame_inset(
+/// 面板外框（逻辑点）：贴屏幕底边、与屏幕同宽，
+/// 并避开左、右、下三边被 Dock 占掉的位置，免得第一张卡片被盖住。
+pub fn board_frame(
     screen: (f32, f32),
     (left, right, bottom): (f32, f32, f32),
 ) -> (egui::Pos2, egui::Vec2) {
@@ -111,7 +107,7 @@ fn run_with(
     // 拿不到屏幕尺寸（Wayland）时先给一个常见尺寸，第一帧再按 egui 报告的显示器尺寸调整。
     let screen = platform::main_screen_size().unwrap_or((1440.0, 900.0));
     let insets = platform::work_area_insets().map_or((0.0, 0.0, 0.0), |(l, r, _, b)| (l, r, b));
-    let (pos, size) = board_frame_inset(screen, insets);
+    let (pos, size) = board_frame(screen, insets);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Cliptray")
         .with_app_id("cliptray")
@@ -184,7 +180,7 @@ mod tests {
 
     #[test]
     fn board_sits_on_the_bottom_edge_at_full_width() {
-        let (pos, size) = board_frame((1728.0, 1117.0));
+        let (pos, size) = board_frame((1728.0, 1117.0), (0.0, 0.0, 0.0));
         assert_eq!(size, egui::vec2(1728.0, 350.0));
         assert_eq!(
             pos,
@@ -195,16 +191,16 @@ mod tests {
 
     #[test]
     fn board_keeps_clear_of_a_side_dock() {
-        let (pos, size) = board_frame_inset((2560.0, 1440.0), (67.0, 0.0, 0.0));
+        let (pos, size) = board_frame((2560.0, 1440.0), (67.0, 0.0, 0.0));
         assert_eq!(pos, egui::pos2(67.0, 1090.0));
         assert_eq!(size, egui::vec2(2493.0, 350.0));
-        let (pos, _) = board_frame_inset((2560.0, 1440.0), (0.0, 0.0, 40.0));
+        let (pos, _) = board_frame((2560.0, 1440.0), (0.0, 0.0, 40.0));
         assert_eq!(pos.y, 1050.0, "底部有 Dock 时面板坐在它上面");
     }
 
     #[test]
     fn board_never_exceeds_a_short_screen() {
-        let (pos, size) = board_frame((800.0, 300.0));
+        let (pos, size) = board_frame((800.0, 300.0), (0.0, 0.0, 0.0));
         assert_eq!((pos.y, size.y), (0.0, 300.0));
     }
 

@@ -441,7 +441,7 @@ impl PickerApp {
         let ppp = ctx.pixels_per_point().max(0.1);
         let insets = crate::platform::work_area_insets()
             .map_or((0.0, 0.0, 0.0), |(l, r, _, b)| (l / ppp, r / ppp, b / ppp));
-        let (pos, size) = super::board_frame_inset((monitor.x, monitor.y), insets);
+        let (pos, size) = super::board_frame((monitor.x, monitor.y), insets);
         let current = ctx.input(|i| i.viewport().inner_rect);
         if current.is_none_or(|r| (r.size() - size).length() > 1.0 || (r.min - pos).length() > 1.0)
         {

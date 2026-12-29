@@ -67,7 +67,7 @@ impl FromStr for Command {
 pub struct Pick {
     pub id: i64,
     pub action: Action,
-    /// 以纯文本写入（丢弃富文本格式；文件条目写成路径文本）。
+    /// 以纯文本写入（丢弃富文本格式）。只作用于文本条目。
     pub plain: bool,
     /// 写入前改写文本；改写后必然是纯文本。
     #[serde(default)]

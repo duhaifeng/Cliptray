@@ -581,18 +581,6 @@ pub fn repair_accessibility() -> bool {
     }
 }
 
-/// 没有授权就弹出系统的授权框。只在 macOS 上有意义，其他平台恒为真。
-pub fn request_accessibility() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        macos::request_accessibility()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
-}
-
 /// macOS 合成按键需要「辅助功能」授权；其他平台不需要，恒为真。
 pub fn accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]

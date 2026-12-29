@@ -176,14 +176,24 @@ pub fn run(cfg: Config, paths: Paths, config_override: Option<PathBuf>) -> Resul
             &paths,
             config_override,
             listener,
-            registered,
-            hk_rx,
-            menu_rx,
-            ctl_tx,
+            Host {
+                hotkey_registered: registered,
+                hotkey_rx: hk_rx,
+                menu_rx,
+                tray_tx: ctl_tx,
+            },
         )
     });
     let _ = std::fs::remove_file(&socket_path);
     result
+}
+
+/// 工作循环与主线程上的平台部分（热键、托盘）之间的连接。
+struct Host {
+    hotkey_registered: Result<()>,
+    hotkey_rx: Receiver<()>,
+    menu_rx: Receiver<MenuAction>,
+    tray_tx: Sender<TrayControl>,
 }
 
 fn run_inner(
@@ -191,10 +201,7 @@ fn run_inner(
     paths: &Paths,
     config_override: Option<PathBuf>,
     listener: std::os::unix::net::UnixListener,
-    hotkey_registered: Result<()>,
-    hotkey_rx: Receiver<()>,
-    menu_rx: Receiver<MenuAction>,
-    tray_tx: Sender<TrayControl>,
+    host: Host,
 ) -> Result<()> {
     let store = Store::open(&paths.data_dir)?;
     let backend = SystemClipboard::new().context("无法访问系统剪切板")?;
@@ -216,11 +223,11 @@ fn run_inner(
     let (ipc_tx, ipc_rx) = channel::<Request>();
     ipc::serve(listener, ipc_tx);
     bridge(ipc_rx, tx.clone(), Event::Ipc);
-    bridge(menu_rx, tx.clone(), Event::Menu);
+    bridge(host.menu_rx, tx.clone(), Event::Menu);
 
     // 不管启动时有没有注册成功都接上：之后在设置里换热键可能才注册成功。
-    bridge(hotkey_rx, tx.clone(), |()| Event::Hotkey);
-    match hotkey_registered {
+    bridge(host.hotkey_rx, tx.clone(), |()| Event::Hotkey);
+    match host.hotkey_registered {
         Ok(()) => {
             eprintln!("全局热键已注册: {hotkey}");
         }
@@ -299,7 +306,7 @@ fn run_inner(
                     }
                     Command::Reload => {
                         let before = core.cfg.clone();
-                        let text = reload(&mut core, paths, &tray_tx, cfg!(target_os = "linux"));
+                        let text = reload(&mut core, paths, &host.tray_tx, cfg!(target_os = "linux"));
                         // 面板进程读的是启动时的配置；配置变了就让它按新配置重启。
                         if core.cfg != before {
                             panel.restart(core.cfg.resident_panel);

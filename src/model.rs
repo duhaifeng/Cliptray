@@ -22,18 +22,6 @@ impl ItemKind {
         self as i64
     }
 
-    pub fn from_i64(v: i64) -> Option<Self> {
-        Some(match v {
-            0 => Self::Text,
-            1 => Self::RichText,
-            2 => Self::Image,
-            3 => Self::File,
-            4 => Self::Folder,
-            5 => Self::Files,
-            _ => return None,
-        })
-    }
-
     pub fn is_file_like(self) -> bool {
         matches!(self, Self::File | Self::Folder | Self::Files)
     }
@@ -647,19 +635,18 @@ pub fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// 数值存在数据库里，不能改。
     #[test]
-    fn kind_roundtrip() {
-        for k in [
+    fn kind_numbers_are_stable() {
+        let kinds = [
             ItemKind::Text,
             ItemKind::RichText,
             ItemKind::Image,
             ItemKind::File,
             ItemKind::Folder,
             ItemKind::Files,
-        ] {
-            assert_eq!(ItemKind::from_i64(k.as_i64()), Some(k));
-        }
-        assert_eq!(ItemKind::from_i64(99), None);
+        ];
+        assert_eq!(kinds.map(ItemKind::as_i64), [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

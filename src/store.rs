@@ -119,6 +119,25 @@ impl Default for Query {
     }
 }
 
+/// 导入结果，iCopy 导入和数据包导入共用。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub inserted: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    /// 失败原因，只留前 8 条给用户看。
+    pub failures: Vec<String>,
+}
+
+impl ImportReport {
+    pub fn fail(&mut self, reason: String) {
+        self.failed += 1;
+        if self.failures.len() < 8 {
+            self.failures.push(reason);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InsertOutcome {
     Inserted(i64),
@@ -222,28 +241,16 @@ impl Store {
         if item.digest.is_empty() {
             anyhow::bail!("条目 {} 没有标识", item.id);
         }
-        let existing: Option<(i64, i64)> = self
+        let taken = self
             .conn
-            .query_row(
-                "select id, favorite from t_data where digest = ? limit 1",
-                [&item.digest],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, favorite)) = existing {
-            if item.favorite && favorite == 0 {
-                self.set_favorite(id, true)?;
-            }
-            return Ok(false);
-        }
-        if item.id > 0 && self.get(item.id)?.is_some() {
+            .prepare("select 1 from t_data where id = ?")?
+            .exists([item.id])?;
+        if taken {
             let mut fresh = item.clone();
             fresh.id = 0;
-            self.write_new(&fresh)?;
-            return Ok(true);
+            return self.insert_if_absent(&fresh);
         }
-        self.write_new(item)?;
-        Ok(true)
+        self.insert_if_absent(item)
     }
 
     /// 全部历史，按 `id` 从小到大。导出用。
@@ -262,40 +269,23 @@ impl Store {
         Ok(out)
     }
 
+    /// `item.id` 大于 0 时沿用它，否则由数据库分配。
     fn write_new(&self, item: &Item) -> Result<()> {
-        let data = serde_json::to_vec(item)?;
-        if item.id > 0 {
-            self.conn.execute(
-                "insert into t_data (id, pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                rusqlite::params![
-                    item.id,
-                    item.kind.as_i64(),
-                    item.source_app.clone().unwrap_or_default(),
-                    item.text.clone().unwrap_or_default(),
-                    item.filepath_column(),
-                    item.created_at,
-                    data,
-                    item.favorite as i64,
-                    item.digest,
-                ],
-            )?;
-        } else {
-            self.conn.execute(
-                "insert into t_data (pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
-                 values (?, ?, ?, ?, ?, ?, ?, ?)",
-                rusqlite::params![
-                    item.kind.as_i64(),
-                    item.source_app.clone().unwrap_or_default(),
-                    item.text.clone().unwrap_or_default(),
-                    item.filepath_column(),
-                    item.created_at,
-                    data,
-                    item.favorite as i64,
-                    item.digest,
-                ],
-            )?;
-        }
+        self.conn.execute(
+            "insert into t_data (id, pastetype, sourcetype, text, filepath, createtime, data, favorite, digest)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                (item.id > 0).then_some(item.id),
+                item.kind.as_i64(),
+                item.source_app.as_deref().unwrap_or_default(),
+                item.text.as_deref().unwrap_or_default(),
+                item.filepath_column(),
+                item.created_at,
+                serde_json::to_vec(item)?,
+                item.favorite as i64,
+                item.digest,
+            ],
+        )?;
         Ok(())
     }
 
